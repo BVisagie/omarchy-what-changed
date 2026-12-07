@@ -1,10 +1,9 @@
 #!/bin/bash
 # what-changed — what actually landed on this machine after `omarchy update`.
 #
-# Sessions come out of /var/log/pacman.log. omarchy-update-keyring always runs
-# `pacman -Sy --needed --noconfirm archlinux-keyring` (older versions omit
-# --needed; 4.5 appends the other installed keyrings), so that invocation marks
-# the head of every `omarchy update`.
+# Sessions come out of /var/log/pacman.log. The keyring package invocation
+# starts each update. It uses -Sy in the combined refresh and install form
+# and -S with both Arch and Omarchy keyrings after a split platform refresh.
 # Everything up to the next one is a single session, however many pacman
 # transactions it took. Recognition and completion-marker
 # inference below distinguish primary changes from uncertain nearby activity.
@@ -20,6 +19,7 @@ readonly MAX_ROWS=500
 OWN_WINDOW=${WHAT_CHANGED_OWN_WINDOW:-3600}
 readonly MAX_FETCH=524288      # cap on a single release body fetched from GitHub
 readonly MAX_STDOUT=524288     # cap on anything this CLI prints
+readonly RELEASE_MAX_AGE=86400
 
 PACMAN_LOG=${WHAT_CHANGED_PACMAN_LOG:-/var/log/pacman.log}
 OMARCHY_STATE=${WHAT_CHANGED_STATE_DIR:-$HOME/.local/state/omarchy}
@@ -114,10 +114,24 @@ parse_log() {
 
     # Share the start marker with ownership recognition. --needed can skip
     # the keyring transaction entirely; the invocation still starts a session.
-    # Omarchy 4.5 refreshes every installed keyring in the same invocation,
-    # archlinux-keyring first.
+    # Omarchy 4.6 can refresh the databases separately for a platform keyring.
     function is_session_start(c) {
-      return c ~ /^pacman -Sy (--noconfirm|--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/
+      return c ~ /^pacman -Sy (--noconfirm|--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/ ||
+             c ~ /^pacman -S (--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring omarchy-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/
+    }
+
+    function modern_orphans(version,   parts) {
+      if (version == "") return multi_keyring
+      sub(/^[0-9]+:/, "", version)
+      return match(version, /^([0-9]+)\.([0-9]+)/, parts) &&
+             (parts[1] + 0 > 4 || (parts[1] + 0 == 4 && parts[2] + 0 >= 5))
+    }
+
+    function command_form(c) {
+      if (c !~ /^pacman -Rns /) return ""
+      if (modern_orphans(known_version))
+        return c ~ /^pacman -Rns --noconfirm / ? "pkg-drop" : ""
+      return c !~ / --noconfirm( |$)/ ? "orphan-legacy" : ""
     }
 
     # Recognition admits only known update commands to the rolling window.
@@ -128,6 +142,8 @@ parse_log() {
       if (c ~ /^pacman -S --noconfirm --needed (-- )?omarchy-keyring$/) return 1        # update-keyring, first run
       if (index(c, "pacman -Syu ") == 1 &&
           index(c, "--overwrite /usr/share/omarchy/*") > 0) return 1             # update-system-pkgs
+      if (c ~ /^pacman -S --needed --noconfirm --ask=4( omarchy\/(mesa|vulkan)-aurora)+$/)
+        return 1                                                             # update-apple-graphics
       if (index(c, "pacman -U") == 1 && index(c, "--config /etc/pacman.conf") > 0 &&
           (index(c, "/.cache/yay/") > 0 || index(c, "/.cache/paru/") > 0)) {
         # `omarchy pkg aur add` runs `yay -S --noconfirm --needed`, which
@@ -137,11 +153,8 @@ parse_log() {
         return index(c, "--needed") == 0
       }
       if (index(c, "pacman -D ") == 1 &&
-          index(c, "--config /etc/pacman.conf") > 0) return 1                    # yay, mark explicit
-      # update-orphan-pkgs runs `sudo pacman -Rns <orphans>`; `omarchy pkg
-      # remove` always passes --noconfirm. That is the whole difference.
-      if (index(c, "pacman -Rns ") == 1 && index(c, "--noconfirm") == 0) return 1
-      return 0
+          index(c, "--config /etc/pacman.conf") > 0) return prev_owned_aur       # yay, mark dependencies
+      return form == "orphan-legacy"
     }
 
     function flush_command(   i, sep) {
@@ -153,9 +166,12 @@ parse_log() {
       if (system_command) {
         if (tx_started == 0 && tx_done == 0) system_end = cmd_last_epoch
         else system_end = (tx_started > 0 && tx_started == tx_done ? tx_end : -1)
+        system_last = cmd_last_epoch
+        system_index = ncmd + 1
       }
-      commands[++ncmd] = sprintf("{\"owned\":%s,\"startedEpoch\":%d,\"finishedEpoch\":%d,\"complete\":%s,\"events\":[",
-        own ? "true" : "false", cmd_epoch, tx_end,
+      ncmd++
+      commands[ncmd] = sprintf("{\"index\":%d,\"owned\":%s,\"aur\":%s,\"form\":\"%s\",\"startedEpoch\":%d,\"finishedEpoch\":%d,\"lastEpoch\":%d,\"complete\":%s,\"events\":[",
+        ncmd, own ? "true" : "false", aur ? "true" : "false", form, cmd_epoch, tx_end, cmd_last_epoch,
         (tx_started > 0 && tx_started == tx_done ? "true" : "false"))
       sep = ""
       for (i = 1; i <= nev; i++) { commands[ncmd] = commands[ncmd] sep ev[i]; sep = "," }
@@ -168,8 +184,8 @@ parse_log() {
       flush_command()
       printf "{\"startedAt\":\"%s\",\"finishedAt\":\"%s\",\"startedEpoch\":%d,\"finishedEpoch\":%d,",
         jesc(s_start), jesc(s_last), s_start_epoch, s_last_epoch
-      printf "\"id\":\"%s\",\"incomplete\":%s,\"systemBoundaryEpoch\":%d,",
-        s_id, (incomplete ? "true" : "false"), system_end
+      printf "\"id\":\"%s\",\"incomplete\":%s,\"systemBoundaryEpoch\":%d,\"systemLastEpoch\":%d,\"systemIndex\":%d,",
+        s_id, (incomplete ? "true" : "false"), system_end, system_last, system_index
       printf "\"versionBefore\":{\"package\":\"%s\",\"version\":\"%s\"},\"commands\":[",
         field(s_seed_package, 128), field(s_seed_version, 64)
       sep = ""
@@ -182,7 +198,9 @@ parse_log() {
       started = 1; s_start = ts; s_last = ts
       s_start_epoch = epoch_of(ts); s_last_epoch = s_start_epoch
       s_id = s_start_epoch >= 0 ? strftime("%Y%m%dT%H%M%SZ", s_start_epoch, 1) : "unknown"
-      ncmd = 0; incomplete = 0; system_end = -1
+      ncmd = 0; incomplete = 0; prev_owned_aur = 0
+      system_end = -1; system_last = -1; system_index = -1
+      multi_keyring = cmd ~ / archlinux-keyring omarchy-keyring( |$)/
       s_seed_package = (known_package != "" ? known_package : "omarchy")
       s_seed_version = known_version
       own_until = (s_start_epoch >= 0 ? s_start_epoch + ownwindow : 0)
@@ -212,10 +230,12 @@ parse_log() {
       else flush_command()
       if (!started) next
       e = epoch_of(ts)
+      form = command_form(cmd)
       own = is_update_cmd(cmd) && (e < 0 || own_until <= 0 || e <= own_until)
       system_command = own && index(cmd, "pacman -Syu ") == 1
       aur = (index(cmd, "pacman -U") == 1 &&
              (index(cmd, "/.cache/yay/") > 0 || index(cmd, "/.cache/paru/") > 0))
+      prev_owned_aur = own && (aur || index(cmd, "pacman -D ") == 1)
       have_command = 1; cmd_epoch = e; cmd_last_epoch = e; tx_end = -1
       tx_started = 0; tx_done = 0; nev = 0; delete ev
       if (own) {
@@ -306,10 +326,11 @@ omarchy_channel() {
 # exactly, allowing the -bin and -git suffixes that AUR builds carry.
 readonly JQ_CLASSES='
   def rebootClass:
-    test("^(linux|linux-lts|linux-zen|linux-hardened|linux-rt|linux-rt-lts|linux-omarchy|linux-t2)$")
+    test("^(linux|linux-lts|linux-zen|linux-hardened|linux-rt|linux-rt-lts|linux-omarchy|linux-t2|linux-aurora|linux-aarch64|linux-omarchy-aarch64|linux-omarchy-n1x|linux-omarchy-dtbs)$")
+    or (test("^linux-omarchy-nvidia(-|$)") and (endswith("-headers") | not))
     or test("^linux-firmware(-|$)")
     or test("^nvidia(-|$)")
-    or test("^(mesa|amdgpu)$");
+    or test("^(mesa|mesa-aurora|amdgpu|hyprland)$");
 
   def omarchyClass:
     . == "omarchy" or . == "omarchy-dev"
@@ -322,7 +343,7 @@ readonly JQ_CLASSES='
     or test("^(cursor|vscodium|neovim)(-|$)")
     or test("^(code|vim|zed|helix|emacs|nvim)(-bin|-git)?$")
     or test("^(foot|alacritty|kitty|ghostty|wezterm)(-bin|-git)?$")
-    or test("^(hyprland|hypridle|hyprlock|hyprpaper|hyprsunset|hyprpicker|quickshell|waybar|xdg-desktop-portal-hyprland)$")
+    or test("^(hypridle|hyprlock|hyprpaper|hyprsunset|hyprpicker|quickshell|waybar|xdg-desktop-portal-hyprland)$")
     or test("^(obsidian|spotify|discord|signal-desktop|telegram-desktop|slack|zoom|thunderbird|1password|bitwarden)(-|$)")
     or test("^(obs-studio|gimp|inkscape|blender|krita|vlc|mpv|steam|lutris|localsend)(-|$)")
     or test("^(mise|git|gh|lazygit|lazydocker|tmux|fastfetch)(-bin|-git)?$");
@@ -331,6 +352,7 @@ readonly JQ_CLASSES='
     elif (.name | omarchyClass) then "omarchy"
     elif (.name | rebootClass) then "reboot"
     elif .attribution == "migration-inferred" then "migration-packages"
+    elif .attribution == "orphan-inferred" then "orphans"
     elif (.name | appClass) then "apps"
     elif .aur then "aur"
     else "other" end;
@@ -405,6 +427,34 @@ enrich_sessions() {
         .row = $row | if $row.priority then . else .bulk += 1 end;
         if .row.priority or .bulk <= $room then .row | del(.priority, .epoch) else empty end);
 
+  def inWindow($s; $end):
+    .owned or (.startedEpoch >= $s.startedEpoch and .startedEpoch >= 0
+               and .startedEpoch <= $end
+               and all(.events[]; .epoch >= 0 and .epoch <= $end)
+               and (.finishedEpoch < 0 or .finishedEpoch <= $end));
+
+  def attributableEvents($s; $windowEnd; $migrationEnd):
+    (first($s.commands[] | select(.index > $s.systemIndex and .owned and .aur) | .index)
+     // null) as $firstAur
+    | foreach ($s.commands[] | select(inWindow($s; $windowEnd))) as $c
+        ({lower: ([$s.systemLastEpoch, $migrationEnd] | max), swept: false};
+         .lower as $lower
+         | .attribution = (if $c.owned then "update-command"
+           elif $c.complete and $s.systemBoundaryEpoch >= 0
+                and $c.startedEpoch >= $s.systemBoundaryEpoch
+                and $c.finishedEpoch >= $c.startedEpoch and $c.finishedEpoch <= $migrationEnd
+           then "migration-inferred"
+           elif (.swept | not) and $c.form == "pkg-drop" and $c.complete
+                and ($c.events | length) > 0 and all($c.events[]; .op == "removed")
+                and $s.systemBoundaryEpoch >= 0 and $c.index > $s.systemIndex
+                and $c.startedEpoch >= $lower and $c.startedEpoch <= $lower + 120
+                and ($firstAur == null or $c.index < $firstAur)
+           then "orphan-inferred" else "nearby-uncertain" end)
+         | if .attribution == "orphan-inferred" then .swept = true else . end
+         | if .attribution != "nearby-uncertain" then .lower = ([$lower, $c.lastEpoch] | max) else . end;
+         .attribution as $attribution
+         | $c.events[] | . + {attribution: $attribution} | . + {bucket: bucket});
+
   . as $raw
   | [range(0; $raw | length) as $i
       | $raw[$i] as $s
@@ -415,20 +465,7 @@ enrich_sessions() {
          else $migrations | map(select(.epoch >= $s.startedEpoch and .epoch <= $graceEnd
                                       and ($nextStart == null or .epoch < $nextStart))) end) as $markers
       | (($markers // []) | map(.epoch) | max // -1) as $migrationEnd
-      | [$s.commands[]
-          # Sessions are split by log order before timestamps are considered.
-          # Candidates must finish inside the fixed time window as well.
-          | select(.owned or (.startedEpoch >= $s.startedEpoch and .startedEpoch >= 0
-                              and .startedEpoch <= $windowEnd
-                              and (all(.events[]; .epoch >= 0 and .epoch <= $windowEnd))
-                              and (.finishedEpoch < 0 or .finishedEpoch <= $windowEnd)))
-          | (if .owned then "update-command"
-             elif .complete and $s.systemBoundaryEpoch >= 0
-                  and .startedEpoch >= $s.systemBoundaryEpoch
-                  and .finishedEpoch >= .startedEpoch and .finishedEpoch <= $migrationEnd
-             then "migration-inferred" else "nearby-uncertain" end) as $attribution
-          | .events[] | . + {attribution: $attribution, bucket: (. + {attribution: $attribution} | bucket)}
-        ] as $events
+      | [attributableEvents($s; $windowEnd; $migrationEnd)] as $events
       | ($events | map(select(.attribution != "nearby-uncertain"))) as $primary
       | ($events | map(select(.attribution == "nearby-uncertain"))) as $nearby
       | [$primary | displayed] as $shown
@@ -443,6 +480,7 @@ enrich_sessions() {
          incomplete: $s.incomplete, source: "pacman-log", isLatest: ($i == ($raw | length) - 1),
          rebootStatus: $rebootStatus, rebootRequired: ($rebootStatus == "pending"),
          rebootReason: ($rebootEvents | map(.name) | unique),
+         lastChangeEpoch: ($primary | map(.epoch | select(. >= 0)) | max // 0),
          migrations: (if $markers == null then null else $markers | map(.id) | sort end),
          counts: (($primary | counts) + {omitted: (($primary | length) - ($shown | length))}),
          nearbyCounts: (($nearby | counts) + {omitted: (($nearby | length) - ($nearbyShown | length))}),
@@ -484,6 +522,16 @@ group_session() {
   jq --arg expand "$expand" "$JQ_CLASSES"'
   def row: {kind: "pkg", op: .op, name: .name, from: .from, to: .to,
             aur: .aur, attribution: .attribution, occurredAt: .occurredAt};
+  def inferredExplanation:
+    any(.items[]; .attribution == "migration-inferred") as $migration
+    | any(.items[]; .attribution == "orphan-inferred") as $orphan
+    | if $migration and $orphan then
+        "Rows marked inferred fall within the migration completion bracket or were removed right after migrations, where omarchy update removes orphaned packages. Concurrent manual commands cannot be ruled out."
+      elif $migration then
+        "Rows marked inferred fall within the migration completion bracket. Concurrent manual commands cannot be ruled out."
+      elif $orphan then
+        "Rows marked inferred were removed right after migrations, where omarchy update removes orphaned packages. omarchy pkg remove uses the same command, so a manual removal at that moment cannot be ruled out."
+      else null end;
   . as $s
   | [ {id: "omarchy", title: "Omarchy"},
       {id: "reboot", title: "Reboot-related changes"},
@@ -491,6 +539,8 @@ group_session() {
       {id: "migration-packages", title: "Migration package changes (inferred)",
        explanation: "Completion markers place these transactions in the migration phase. Concurrent manual commands cannot be ruled out."},
       {id: "migrations", title: "Migrations"},
+      {id: "orphans", title: "Orphaned packages removed (inferred)",
+       explanation: "Removed right after migrations, where omarchy update removes orphaned packages. omarchy pkg remove uses the same command, so a manual removal at that moment cannot be ruled out."},
       {id: "aur", title: "AUR"},
       {id: "other", title: "Other packages", collapsed: true},
       {id: "nearby", title: "Other changes during this window",
@@ -505,8 +555,9 @@ group_session() {
           .items = ($s.events | map(select(.bucket == $g.id) | row) | sort_by(.name))
           | .count = ($s.groupCounts[.id] // 0)
           | .omitted = (.count - (.items | length))
-          | if (.id == "omarchy" or .id == "reboot") and any(.items[]; .attribution == "migration-inferred") then
-              .explanation = "Rows marked inferred fall within the migration completion bracket. Concurrent manual commands cannot be ruled out."
+          | if .id == "omarchy" or .id == "reboot" then
+              inferredExplanation as $explanation
+              | if $explanation != null then .explanation = $explanation else . end
             else . end
           | if .id == "other" then
               .title = (if .count == 1 then "1 other package" else "\(.count) other packages" end)
@@ -514,48 +565,157 @@ group_session() {
             else . end
         end)
   | map(select(.id == "other" or .count > 0))
-  | {schemaVersion: $s.schemaVersion, session: ($s | del(.events, .schemaVersion, .groupCounts)), groups: .}
+  | {schemaVersion: $s.schemaVersion, session: ($s | del(.events, .schemaVersion, .groupCounts, .lastChangeEpoch)), groups: .}
   '
 }
 
 # ------------------------------------------------------------ release notes
 
-# Release bodies retain the 1.0 cache behavior in this accuracy release. Tags
-# are immutable, but descriptions can be edited; revalidation is future work.
-# Requests use only validated release versions, never raw log text.
-fetch_release() {
-  local version="$1" cache
+# Requests use validated release versions and paths, never raw log text.
+release_request() {
+  local path="$1" output="$2" headers="$3"
+  shift 3
+  curl --silent --show-error --fail --location \
+    --proto '=https' --max-redirs 1 --max-time 10 --max-filesize "$MAX_FETCH" \
+    -H 'Accept: application/vnd.github+json' -D "$headers" -w '%{http_code}' "$@" \
+    "https://$API_HOST/repos/$REPO/$path" -o "$output" 2>/dev/null
+}
+
+valid_etag() {
+  local LC_ALL=C pattern='^(W/)?"[!-~]{1,128}"$'
+  [[ $1 =~ $pattern ]]
+}
+
+release_etag() {
+  local etag
+  # Redirects can deliver more than one header block.
+  etag=$(awk 'BEGIN {IGNORECASE=1}
+    /^HTTP\// {etag=""}
+    /^ETag:/ {sub(/\r$/, ""); sub(/^[^:]*:[ \t]*/, ""); etag=$0}
+    END {print etag}' "$1")
+  if valid_etag "$etag"; then printf '%s' "$etag"; fi
+}
+
+release_payload() {
+  jq -ce --arg tag "$1" '
+    select(.tag_name == $tag and (.body | type) == "string")
+    | {tag: .tag_name, name: (.name // ""), url: (.html_url // ""), body}
+  ' "$2" 2>/dev/null
+}
+
+stable_release() {
+  release_payload "$1" "$2" | jq -ce --argjson now "$3" --arg etag "$4" '
+    def newsUrl:
+      "https://omarchy\\.org/news/[0-9]{4}/[0-9]{2}/[a-z0-9-]+/?" as $url
+      | first(match("\\]\\((\($url))\\)").captures[0].string)
+        // first(match("\($url)(?=$|[\\s)>!,;]|\\.(?:\\s|$))").string) // null;
+    . + {fetchedAt: $now, etag: $etag}
+    | (.body | newsUrl) as $news
+    | if $news then .newsUrl = $news else . end
+  '
+}
+
+is_release_stub() {
+  jq -e '.body | contains("https://omarchy.org/news/") and
+    (test("(^|\\n)( {0,3}#{1,6}[\\t ]|[\\t ]*([-*+]|[0-9]+[.)])[\\t ]|\\S[^\\n]*\\n {0,3}(=+|-+)[\\t ]*\\r?(\\n|$))") | not)
+  ' >/dev/null <<<"$1"
+}
+
+# A successful refs lookup with no matching RC completes the stable stub.
+fetch_candidate_notes() {
+  local tag="$1" stable="$2" tmp="$3" headers="$4" candidate url code
+  code=$(release_request "git/matching-refs/tags/$tag-rc" "$tmp" "$headers") && [[ $code == 200 ]] || return 2
+  candidate=$(jq -er --arg tag "$tag" '
+    select(type == "array") | [ .[] | .ref | strings
+      | select(startswith("refs/tags/" + $tag + "-rc"))
+      | capture("^refs/tags/(?<tag>v[0-9]+\\.[0-9]+\\.[0-9]+-rc(?<number>[0-9]{1,3}))$")
+    ] | max_by(.number | tonumber) | .tag // ""
+  ' "$tmp" 2>/dev/null) || return 1
+  if [[ -z $candidate ]]; then
+    jq -ce '.complete = true' <<<"$stable"
+    return
+  fi
+  code=$(release_request "releases/tags/$candidate" "$tmp" "$headers") && [[ $code == 200 ]] || return 2
+  url="https://github.com/$REPO/releases/tag/$candidate"
+  release_payload "$candidate" "$tmp" | jq -ce --arg url "$url" --slurpfile stable <(printf '%s\n' "$stable") '
+    select(.url == $url and .body != "")
+    | (.body | gsub("\\r\\n?"; "\n")) as $body
+    | (first($body | match("(^|\\n)## ")) // null) as $heading
+    | $stable[0] + {summary: $stable[0].body, notesFrom: {tag, url}, complete: true,
+       body: (if $heading then $body[$heading.offset:] | ltrimstr("\n")
+              else $body | sub("\\A(>[^\\n]*(\\n|$))*\\n*"; "") end)}
+  '
+}
+
+# Exit 2 means a failed network request. Exit 3 also signals failure but
+# includes a cached release or stable stub on stdout.
+fetch_release() (
+  local version="$1" offline="$2" cache tag body="" tmp headers result rc=0 now fresh=false etag code
+  local conditional=()
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  cache="$CACHE_DIR/releases/v$version.json"
-
-  if [[ -s $cache ]]; then cat "$cache"; return 0; fi
-
-  mkdir -p "$CACHE_DIR/releases"
-  chmod 700 "$CACHE_DIR" "$CACHE_DIR/releases" 2>/dev/null || true
-
-  local tmp body
-  tmp=$(mktemp "$CACHE_DIR/releases/.fetch.XXXXXX") || return 1
-  # shellcheck disable=SC2064
-  trap "rm -f '$tmp'" RETURN
-
-  # 2 means "the network said no", which the caller uses to stop walking the
-  # rest of the tags. Offline, one 10s timeout is the honest cost of finding
-  # out; twenty of them is a hung notes tab.
-  if ! curl --silent --show-error --fail --location \
-        --proto '=https' --max-redirs 1 --max-time 10 \
-        --max-filesize "$MAX_FETCH" \
-        -H 'Accept: application/vnd.github+json' \
-        "https://$API_HOST/repos/$REPO/releases/tags/v$version" -o "$tmp" 2>/dev/null; then
-    return 2
+  tag="v$version"
+  now=$(date +%s)
+  cache="$CACHE_DIR/releases/$tag.json"
+  if [[ -s $cache ]]; then
+    body=$(jq -ce --arg tag "$tag" 'select(.tag == $tag and (.body | type) == "string")' "$cache" 2>/dev/null) || body=""
+    if [[ -n $body ]] && jq -e --argjson now "$now" --argjson age "$RELEASE_MAX_AGE" '
+      .fetchedAt | type == "number" and . >= ($now - $age) and . <= $now
+    ' >/dev/null <<<"$body"; then
+      fresh=true
+    fi
+    if [[ $fresh == true ]] && jq -e '.complete != false' >/dev/null <<<"$body"; then
+      printf '%s\n' "$body"
+      return 0
+    fi
+  fi
+  if (( offline )); then
+    [[ -n $body ]] || return 2
+    printf '%s\n' "$body"
+    return 3
   fi
 
-  body=$(jq -c '{ tag: (.tag_name // ""), name: (.name // ""),
-                  url: (.html_url // ""), body: (.body // "") }' "$tmp" 2>/dev/null) || return 1
-  [[ -n $body && $body != null ]] || return 1
-  printf '%s\n' "$body" >"$cache"
-  chmod 600 "$cache" 2>/dev/null || true
+  mkdir -p "$CACHE_DIR/releases" || return 1
+  chmod 700 "$CACHE_DIR" "$CACHE_DIR/releases" 2>/dev/null || true
+  umask 077
+  tmp=$(mktemp "$CACHE_DIR/releases/.fetch.XXXXXX") || return 1
+  headers="$tmp.headers"
+  trap 'rm -f -- "$tmp" "$headers"' EXIT
+
+  if [[ $fresh == false ]]; then
+    etag=$(jq -r '.etag | strings' <<<"$body")
+    if valid_etag "$etag"; then conditional=(-H "If-None-Match: $etag"); fi
+    code=$(release_request "releases/tags/$tag" "$tmp" "$headers" "${conditional[@]}") || code=""
+    if [[ $code == 304 && -n $body ]]; then
+      body=$(jq -c --argjson now "$now" '.fetchedAt = $now' <<<"$body")
+    elif [[ $code == 200 ]] && result=$(stable_release "$tag" "$tmp" "$now" "$(release_etag "$headers")"); then
+      if is_release_stub "$result"; then
+        # A new ETag can reflect metadata changes with the same description.
+        result=$(jq -c --slurpfile cached <(printf '%s\n' "$body") '
+          .complete = ($cached[0].complete == true and $cached[0].notesFrom == null
+                       and $cached[0].body == .body)
+        ' <<<"$result")
+      fi
+      body=$result
+    else
+      [[ -n $body ]] || return 2
+      printf '%s\n' "$body"
+      return 3
+    fi
+  fi
+  if jq -e '.complete == false' >/dev/null <<<"$body"; then
+    if result=$(fetch_candidate_notes "$tag" "$body" "$tmp" "$headers"); then
+      body=$result
+    else
+      rc=$?
+    fi
+  fi
+  # The same-directory rename keeps concurrent readers on a whole release.
+  if printf '%s\n' "$body" >"$tmp"; then
+    mv -f -- "$tmp" "$cache"
+  fi
   printf '%s\n' "$body"
-}
+  if (( rc == 2 )); then return 3; fi
+)
 
 # A supported release may carry a numeric pacman pkgrel, never a dev suffix.
 release_version() {
@@ -607,14 +767,9 @@ notes_json() {
   while IFS= read -r tag; do
     [[ -n $tag ]] || continue
     local rel
-    if (( offline )) && [[ ! -s $CACHE_DIR/releases/v$tag.json ]]; then missing=1; continue; fi
-    rc=0; rel=$(fetch_release "$tag") || rc=$?
-    if (( rc == 0 )); then
-      releases+=("$rel")
-    else
-      missing=1
-      if (( rc == 2 )); then offline=1; fi
-    fi
+    rc=0; rel=$(fetch_release "$tag" "$offline") || rc=$?
+    if (( rc == 0 || rc == 3 )); then releases+=("$rel"); else missing=1; fi
+    if (( rc == 2 || rc == 3 )); then offline=1; fi
   done <<<"$tags"
 
   local joined
@@ -627,36 +782,48 @@ notes_json() {
     return 0
   fi
 
-  jq -n --argjson s "$session" --argjson r "$joined" --argjson partial "$missing" \
-    '{ schemaVersion: 1, session: $s,
-       status: (if $partial == 1 then "partial" else "ok" end),
-       releases: $r,
-       message: (if $partial == 1 then "Some release notes could not be fetched." else "" end) }'
+  jq --slurpfile s <(printf '%s\n' "$session") --argjson partial "$missing" \
+    '. as $r | any($r[]; .complete == false) as $stub
+     | { schemaVersion: 1, session: $s[0],
+         status: (if $stub or $partial == 1 then "partial" else "ok" end),
+         releases: ($r | map(del(.etag, .fetchedAt, .complete))),
+         message: (if $stub then "Full notes could not be fetched."
+                   elif $partial == 1 then "Some release notes could not be fetched." else "" end) }' <<<"$joined"
 }
 
 # ------------------------------------------------------------- read marker
 
-# One line naming the newest session the user has seen. Written by the overlay
-# when it opens, read by the bar widget to decide whether it exists at all.
+# One line records the session ID and how much of that session has been read.
 # Never fatal: a machine that cannot write state still shows every view.
+session_marker() {
+  jq -r 'select(. != null) | "\(.id) \(.counts.total):\(.lastChangeEpoch)"'
+}
+
 read_marker() {
   [[ -r $MARKER ]] || return 1
-  local id
-  id=$(head -c 64 "$MARKER" 2>/dev/null | tr -d '[:space:]')
-  [[ $id =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
-  printf '%s' "$id"
+  local line pattern='^[[:blank:]]*([0-9]{8}T[0-9]{6}Z)([[:blank:]]+([0-9]{1,16}:[0-9]{1,16}))?[[:blank:]]*$'
+  line=$(head -c 64 -- "$MARKER" 2>/dev/null) || return 1
+  [[ ${line%$'\r'} =~ $pattern ]] || return 1
+  printf '%s %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
 }
 
 write_marker() {
-  local id="$1"
-  [[ $id =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
+  local line="$1" mode=${2:-replace}
+  [[ $line =~ ^[0-9]{8}T[0-9]{6}Z\ [0-9]+:[0-9]+$ ]] || return 1
   mkdir -p "$STATE_DIR" 2>/dev/null || return 1
   chmod 700 "$STATE_DIR" 2>/dev/null || true
   local tmp
   tmp=$(mktemp "$STATE_DIR/.last-read.XXXXXX" 2>/dev/null) || return 1
-  printf '%s\n' "$id" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  printf '%s\n' "$line" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   chmod 600 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$MARKER" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  if [[ $mode == adopt ]]; then
+    # First-run status must not replace a marker created by a concurrent reader.
+    local rc=0
+    ln -T -- "$tmp" "$MARKER" 2>/dev/null || rc=$?
+    rm -f -- "$tmp"
+    return "$rc"
+  fi
+  mv -fT -- "$tmp" "$MARKER" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
 }
 
 compare_url() {
@@ -739,7 +906,8 @@ render_show_text() {
             elif $g.id == "other" and ($g.items | length) == 0
             then "  (what-changed show --expand other)"
             else ($g.items[] | "  \(.name | pad($w))  \(versionText)"
-                  + (if .attribution == "migration-inferred" then " (inferred)" else "" end) | sub(" +$"; ""))
+                  + (if .attribution == "migration-inferred" or .attribution == "orphan-inferred"
+                     then " (inferred)" else "" end) | sub(" +$"; ""))
             end )
       ),
       (if $s.counts.omitted > 0 then "\n\($s.counts.omitted) further package rows omitted." else empty end),
@@ -748,12 +916,23 @@ render_show_text() {
 }
 
 render_notes_text() {
+  # A link whose label shows a different URL than it points to (the v4.6.0
+  # stub's "Release notes" link) gets its target in the label, as the viewer
+  # does in Model.inlineText.
   jq -r '
+    def links:
+      gsub("\\[(?<label>[^\\]]*)\\]\\((?<url>[^)]*)\\)";
+        (.url | capture("^\\s*(?<h>\\S*)").h) as $h
+        | "[" + (if ($h | test("^https://\\S+$")) then .label | sub("https?://\\S+"; $h)
+                 else .label end) + "](" + .url + ")");
     .session as $s
     | if .status == "no-jump" or .status == "unavailable" then .message
       else ( .releases[]
              | "── \(.name // .tag) ──────────────────────────────────────",
-               "\(.url)", "", (.body // ""), "" ),
+               "\(.url)", "",
+               (if .notesFrom then (.summary // "" | links), "",
+                 "Full notes from release candidate \(.notesFrom.tag) — the final release may differ.", ""
+                 else empty end), (.body // "" | links), "" ),
              (if .status == "partial" then .message else empty end)
       end
   '
@@ -822,7 +1001,7 @@ case "$CMD" in
       emit "$(jq -c '{ schemaVersion: .schemaVersion,
                        currentRebootRequest: .currentRebootRequest,
                        defaultSessionId: .defaultSessionId,
-                       sessions: [ .sessions[] | del(.events, .groupCounts) ] }' <<<"$ALL")"
+                       sessions: [ .sessions[] | del(.events, .groupCounts, .lastChangeEpoch) ] }' <<<"$ALL")"
     else
       render_sessions_text <<<"$ALL"
     fi
@@ -844,7 +1023,7 @@ case "$CMD" in
     ;;
 
   notes)
-    session=$(pick_session "$SESSION_ARG")
+    session=$(pick_session "$SESSION_ARG" | jq -c 'del(.lastChangeEpoch)')
     out=$(notes_json "$session")
     # Release bodies are upstream prose of unbounded length. Give each an equal
     # share of the budget and mark any that were shortened.
@@ -876,33 +1055,30 @@ case "$CMD" in
     # the newest and start quiet. A marker we cannot read means we do not know
     # what has been seen -- and claiming "all read" would swallow a real one,
     # so it counts as unread until the next open rewrites it.
-    last=""
-    if [[ -e $MARKER ]]; then
-      last=$(read_marker || printf '%s' "__unreadable__")
-    elif [[ -n $newest_id ]]; then
-      write_marker "$newest_id" && last="$newest_id"
+    if [[ ! -e $MARKER && -n $newest_id ]]; then
+      write_marker "$(session_marker <<<"$newest")" adopt || true
     fi
-
-    unread=false
-    [[ -n $newest_id && $last != "$newest_id" ]] && unread=true
-    # The sentinel is internal; the caller sees "we have no id" instead.
-    [[ $last == "__unreadable__" ]] && last=""
+    IFS=' ' read -r last fingerprint <<<"$(read_marker || true)"
 
     out=$(jq -nc --argjson currentRebootRequest "$(jq .currentRebootRequest <<<"$ALL")" \
                  --argjson schema "$SCHEMA_VERSION" --argjson newest "$newest" \
-                 --arg last "$last" --argjson unread "$unread" \
-      '{ schemaVersion: $schema,
+                 --arg last "$last" --arg fingerprint "$fingerprint" \
+      '(if $fingerprint == "" then null else
+          ($fingerprint | split(":") | map(tonumber)) as $parts
+          | {total: $parts[0], lastChangeEpoch: $parts[1]} end) as $read
+       | { schemaVersion: $schema,
          newest: (if $newest == null then null
-                  else ($newest | del(.events, .groupCounts)) end),
-         lastRead: $last, currentRebootRequest: $currentRebootRequest,
-         unread: $unread }')
+                  else ($newest | del(.events, .groupCounts, .lastChangeEpoch)) end),
+         lastRead: $last, lastReadFingerprint: $read, currentRebootRequest: $currentRebootRequest,
+         unread: ($newest != null and ($newest.id != $last or ($read != null and
+                   ($newest.counts.total > $read.total or $newest.lastChangeEpoch > $read.lastChangeEpoch)))) }')
 
     if (( JSON )); then
       emit "$out"
     elif [[ $newest_id == "" ]]; then
       if (( SESSION_COUNT > 0 )); then echo "No package changes or incomplete transactions recorded."
       else echo "No update sessions yet."; fi
-    elif [[ $unread == true ]]; then
+    elif [[ $(jq -r '.unread' <<<"$out") == true ]]; then
       jq -r '"Unread: \(.newest.label)  \(.newest.omarchy.to)"' <<<"$out"
     else
       jq -r '"Latest recorded session already read: \(.newest.label)"' <<<"$out"
@@ -914,8 +1090,8 @@ case "$CMD" in
     # every open and must not care whether state is writable.
     if (( SESSION_COUNT > 0 )); then
       if [[ -z $SESSION_ARG || $SESSION_ARG == latest ]]; then
-        target=$(jq -r '.id // empty' <<<"$DEFAULT_SESSION")
-      else target=$(jq -r '.id' <<<"$(pick_session "$SESSION_ARG")"); fi
+        target=$(session_marker <<<"$DEFAULT_SESSION")
+      else target=$(pick_session "$SESSION_ARG" | session_marker); fi
       if [[ -n $target ]]; then write_marker "$target" || true; fi
     fi
     exit 0

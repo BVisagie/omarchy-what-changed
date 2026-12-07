@@ -44,6 +44,14 @@ Item {
   property var notes: null
   property bool notesLoading: false
   property bool notesLoaded: false
+  readonly property string newsUrl: {
+    if (!root.notes || !root.notes.ok) return ""
+    for (let i = root.notes.releases.length - 1; i >= 0; i--) {
+      const url = root.notes.releases[i].newsUrl
+      if (url) return url
+    }
+    return ""
+  }
 
   // The CLI ships inside the plugin, so resolve it from this file rather than
   // guessing at $HOME — the plugin folder is wherever the user installed it.
@@ -311,6 +319,11 @@ Item {
     root.startRequest("compare", [root.cli, "compare-url", id], id)
   }
 
+  function openNews() {
+    if (root.tab === "notes" && root.newsUrl)
+      Quickshell.execDetached(["xdg-open", root.newsUrl])
+  }
+
   // ----------------------------------------------------------------- procs
 
   Process {
@@ -435,6 +448,8 @@ Item {
             root.step(-1); event.accepted = true         // newer
           } else if (event.key === Qt.Key_O) {
             root.openCompare(); event.accepted = true
+          } else if (event.key === Qt.Key_N && root.tab === "notes" && root.newsUrl) {
+            root.openNews(); event.accepted = true
           } else if (event.key === Qt.Key_J || event.key === Qt.Key_Down) {
             body.scrollBy(Commons.Style.space(60)); event.accepted = true
           } else if (event.key === Qt.Key_K || event.key === Qt.Key_Up) {
@@ -692,6 +707,7 @@ Item {
           Repeater {
             model: [root.tab === "machine" ? "Tab notes" : "Tab machine", "[ ] session", "j k scroll"]
               .concat(root.tab === "machine" ? ["e expand"] : (footer.canCompare ? ["o compare on GitHub"] : []))
+              .concat(root.tab === "notes" && root.newsUrl ? ["n open release notes"] : [])
               .concat(["Esc / q close"])
             delegate: Text {
               required property string modelData

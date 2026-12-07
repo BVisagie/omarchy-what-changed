@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +45,7 @@ def rows(payload):
     return [r for g in payload['groups'] for r in g['items'] if r['kind'] == 'pkg']
 
 
-class Accuracy(unittest.TestCase):
+class CliTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -67,8 +68,8 @@ class Accuracy(unittest.TestCase):
                     'WHAT_CHANGED_CACHE_DIR': str(self.root / 'cache'), 'WHAT_CHANGED_OWN_WINDOW': '3600'}
         self.env.pop('WHAT_CHANGED_REBOOT_MARKER_EPOCH', None)
 
-    def marker(self, second=20):
-        path = self.state / 'migrations/1789325478.sh'
+    def marker(self, second=20, migration='1789325478'):
+        path = self.state / 'migrations' / f'{migration}.sh'
         path.touch()
         os.utime(path, (BASE + second, BASE + second))
 
@@ -82,6 +83,8 @@ class Accuracy(unittest.TestCase):
     def show(self):
         return self.cli('show', '--expand', 'other')
 
+
+class Accuracy(CliTest):
     def test_keyring_start_formats_and_unread_status(self):
         commands = [KEYRING, 'pacman -Sy --needed --noconfirm archlinux-keyring',
                     'pacman -Sy --noconfirm --needed archlinux-keyring']
@@ -220,10 +223,15 @@ class Accuracy(unittest.TestCase):
                 self.assertEqual(status['newest'], failed_session)
                 self.cli('mark-read', json_output=False)
                 self.assertFalse(self.cli('status')['unread'])
+                self.assertEqual((self.root / 'read/last-read').read_text(), failed_session['id'] + ' 0:0\n')
 
     def test_keyring_like_commands_do_not_start_sessions(self):
         for argv in ['pacman -Sy --needed --noconfirm omarchy-keyring',
                      'pacman -S --needed --noconfirm archlinux-keyring',
+                     'pacman -S --noconfirm --needed -- archlinux-keyring',
+                     'pacman -S --noconfirm archlinux-keyring omarchy-keyring',
+                     'pacman -S --needed --noconfirm archlinux-keyring omarchy-keyring foo',
+                     'pacman -S --needed --noconfirm omarchy-keyring archlinux-keyring',
                      'pacman -Sy --needed archlinux-keyring',
                      'pacman -Sy --needed --noconfirm archlinux-keyring-extra',
                      'pacman -Sy --needed --noconfirm archlinux-keyring extra',
@@ -256,15 +264,26 @@ class Accuracy(unittest.TestCase):
         self.assertEqual(rebooted['rebootReason'], ['linux-omarchy'])
 
     def test_kernel_families_and_classification_retention(self):
-        events = [f'upgraded filler{i} (1 -> 2)' for i in range(600)] + [
-            f'installed {n} (7.2.5-3)' for n in ['linux-omarchy', 'linux-t2', 'linux-omarchy-headers', 'linux-t2-headers', 'mesa-utils', 'linux-firmwarefake', 'nvidiafake']]
+        related = ['linux-omarchy', 'linux-t2', 'linux-aurora', 'linux-aarch64', 'linux-omarchy-aarch64',
+                   'linux-omarchy-n1x', 'linux-omarchy-dtbs', 'linux-omarchy-nvidia',
+                   'linux-omarchy-nvidia-open', 'mesa-aurora', 'hyprland']
+        unrelated = ['linux-omarchy-headers', 'linux-t2-headers', 'linux-aurora-headers',
+                     'linux-omarchy-nvidia-open-headers', 'mesa-utils', 'vulkan-aurora',
+                     'linux-firmwarefake', 'nvidiafake', 'xpadneo-dkms']
+        events = [f'upgraded filler{i} (1 -> 2)' for i in range(600)]
+        events += [f'installed {n} (7.2.5-3)' for n in related + unrelated]
+        events += ['installed quickshell (1)']
         self.log.write_text(update(events))
         out = self.show()
         reboot = next(g for g in out['groups'] if g['id'] == 'reboot')
-        self.assertEqual([r['name'] for r in reboot['items']], ['linux-omarchy', 'linux-t2'])
-        self.assertEqual(out['session']['counts']['total'], 608)
-        self.assertEqual(out['session']['counts']['omitted'], 108)
+        self.assertEqual([r['name'] for r in reboot['items']], sorted(related))
+        total = len(events) + 1  # Includes the keyring reinstall.
+        self.assertEqual(out['session']['counts']['total'], total)
+        self.assertEqual(out['session']['counts']['omitted'], total - 500)
         self.assertEqual(len(rows(out)), 500)
+        self.log.write_text(update(events[600:]))
+        apps = next(g for g in self.show()['groups'] if g['id'] == 'apps')
+        self.assertEqual([r['name'] for r in apps['items']], ['quickshell'])
 
     def test_candidate_command_forms_and_independent_aur_provenance(self):
         forms = ['pacman -S --noconfirm --needed candidate', 'pacman -S --noconfirm --needed -- candidate',
@@ -375,6 +394,27 @@ class Accuracy(unittest.TestCase):
         self.assertEqual(out['session']['finishedAt'], stamp(3))
         self.assertNotIn('too-late', [r['name'] for r in rows(out)])
         self.assertNotIn('fake-orphan', [r['name'] for r in rows(out)])
+
+    def test_yay_marks_only_follow_owned_aur_commands(self):
+        install = 'pacman -S --needed --noconfirm --config /etc/pacman.conf -- omarchy/brave-origin-bin'
+        mark = 'pacman -D -q --asexplicit --noconfirm --config /etc/pacman.conf -- brave-origin-bin'
+        self.log.write_text(update() + transaction(115, install, ['installed brave-origin-bin (1)'])
+                            + command(118, mark)
+                            + transaction(1850, 'pacman -S manual', ['installed manual (1)']))
+        out = self.show()
+        self.assertEqual(out['session']['finishedAt'], stamp(3))
+        self.assertEqual([r['name'] for r in rows(out) if r['attribution'] == 'nearby-uncertain'],
+                         ['brave-origin-bin'])
+
+        aur = 'pacman -U --config /etc/pacman.conf --noconfirm /home/u/.cache/yay/pkg/file.pkg.tar.zst'
+        self.log.write_text(update() + transaction(115, aur, ['upgraded pkg (1 -> 2)'])
+                            + command(118, mark.replace('--asexplicit', '--asdeps'))
+                            + command(119, mark) + command(120, 'pacman -Q pkg') + command(121, mark))
+        out = self.show()
+        self.assertEqual(out['session']['finishedAt'], stamp(119))
+        packages = {r['name']: r for r in rows(out)}
+        self.assertTrue(packages['pkg']['aur'])
+        self.assertEqual(packages['pkg']['attribution'], 'update-command')
 
     def test_candidate_before_system_completion_remains_uncertain(self):
         self.log.write_text(transaction(0, KEYRING, []) + transaction(1, 'pacman -S before', ['installed before (1)'])
@@ -570,7 +610,415 @@ class Accuracy(unittest.TestCase):
         self.assertEqual(self.show()['currentRebootRequest'], 'unknown')
         marker.unlink()
         self.assertEqual(self.show()['currentRebootRequest'], 'absent')
-        self.assertEqual((self.root / 'read/last-read').read_text(), '20260916T055719Z\n')
+        self.assertEqual((self.root / 'read/last-read').read_text(), f'20260916T055719Z 2:{BASE + 2}\n')
+
+    def test_read_fingerprint_detects_same_second_and_later_growth(self):
+        arch = command(0, KEYRING)
+        original = arch + transaction(2, SYSTEM, ['installed first (1)'])
+        self.log.write_text(original)
+        status = self.cli('status')
+        session_id = status['newest']['id']
+        marker = self.root / 'read/last-read'
+        self.assertEqual(marker.read_text(), f'{session_id} 1:{BASE + 2}\n')
+        self.assertEqual(status['lastRead'], session_id)
+        self.assertEqual(status['lastReadFingerprint'], {'total': 1, 'lastChangeEpoch': BASE + 2})
+        self.assertNotIn('lastChangeEpoch', status['newest'])
+
+        # A second primary row in the same second grows only the count.
+        self.log.write_text(arch + transaction(2, SYSTEM, ['installed first (1)', 'installed second (1)']))
+        self.assertTrue(self.cli('status')['unread'])
+        marker.write_text(f' {session_id} \r\n')
+        legacy = self.cli('status')
+        self.assertFalse(legacy['unread'])
+        self.assertIsNone(legacy['lastReadFingerprint'])
+        self.cli('mark-read', json_output=False)
+        self.assertEqual(marker.read_text(), f'{session_id} 2:{BASE + 2}\n')
+
+        # If retained rows shrink, a newer event alone also makes it unread.
+        self.log.write_text(arch + transaction(4, SYSTEM, ['installed late (1)']))
+        self.assertTrue(self.cli('status')['unread'])
+        self.assertNotIn('lastChangeEpoch', self.cli('sessions')['sessions'][0])
+        self.assertNotIn('lastChangeEpoch', self.show()['session'])
+        self.assertNotIn('lastChangeEpoch', self.cli('notes')['session'])
+
+
+class Fixture46(CliTest):
+    drop = 'pacman -Rns --noconfirm'
+    aur = 'pacman -U --config /etc/pacman.conf /home/u/.cache/yay/pkg/file.pkg.tar.zst'
+
+    def load_x86(self):
+        self.log.write_text((ROOT / 'test/fixtures/update-4.5-to-4.6.log').read_text())
+        first = dt.datetime(2026, 12, 4, 17, tzinfo=dt.timezone.utc).timestamp()
+        for offset in (7248, 7258, 7268, 7278, 7290):
+            epoch = int(first) + offset
+            self.marker(epoch - BASE, str(epoch))
+
+    def load_platform(self):
+        self.log.write_text((ROOT / 'test/fixtures/update-4.6-platform-keyring.log').read_text())
+
+    def test_platform_keyring_starts_session(self):
+        self.load_platform()
+        latest, = self.cli('sessions')['sessions']
+        self.assertEqual(latest['startedAt'], '2026-12-04T17:00:02+0000')
+        self.assertEqual(latest['omarchy']['jump'], '4.5.0-1 → 4.6.0-1')
+
+    def test_apple_graphics_swap_is_owned(self):
+        self.load_platform()
+        out = self.show()
+        packages = {r['name']: r['attribution'] for r in rows(out)}
+        self.assertEqual(packages['mesa'], 'update-command')
+        self.assertEqual(packages['mesa-aurora'], 'update-command')
+        self.assertEqual(out['session']['nearbyCounts']['total'], 0)
+        self.assertEqual(out['session']['rebootReason'], ['linux-aurora', 'mesa', 'mesa-aurora'])
+
+    def test_bare_refresh_does_not_extend_previous_session(self):
+        late = transaction(1900, 'pacman -S manual', ['installed manual (1)'])
+        late += transaction(3800, SYSTEM, ['installed later (1)'])
+        self.log.write_text(update() + late)
+        previous, = self.cli('sessions')['sessions']
+        self.log.write_text(update() + command(1700, 'pacman -Sy --noconfirm') + late
+                            + command(5000, 'pacman -S --noconfirm --needed -- archlinux-keyring omarchy-keyring'))
+        latest, earlier = self.cli('sessions')['sessions']
+        self.assertEqual(latest['startedAt'], stamp(5000))
+        self.assertEqual(earlier, previous | {'isLatest': False})
+
+    def test_x86_session_and_migrations(self):
+        self.load_x86()
+        latest, earlier = self.cli('sessions')['sessions']
+        self.assertEqual(earlier['omarchy']['to'], '4.5.0-1')
+        self.assertEqual(latest['omarchy']['jump'], '4.5.0-1 → 4.6.0-1')
+        packages = {r['name']: r for r in rows(self.show())}
+        self.assertEqual(
+            {name for name, row in packages.items() if row['attribution'] == 'migration-inferred'},
+            {'folio', 'omaview', 'imv', 'mpv-mpris', 'yaru-icon-theme', 'voxtype-bin'})
+        self.assertTrue(packages['custom-app']['aur'])
+        self.assertEqual(packages['custom-app']['attribution'], 'update-command')
+        self.assertFalse(packages['brave-origin-bin']['aur'])
+
+    def test_x86_orphan_sweep_is_counted(self):
+        self.load_x86()
+        out = self.show()
+        group = next(g for g in out['groups'] if g['id'] == 'orphans')
+        self.assertEqual(group['count'], 3)
+        self.assertEqual({r['attribution'] for r in group['items']}, {'orphan-inferred'})
+        self.assertEqual(out['session']['counts']['total'], 46)
+        self.assertEqual(out['session']['counts']['removed'], 6)
+        nearby = next(g for g in out['groups'] if g['id'] == 'nearby')
+        self.assertEqual([r['name'] for r in nearby['items']], ['brave-origin-bin', 'htop'])
+        self.assertIn('removed 1.0-1 (inferred)', self.cli('show', json_output=False))
+
+    def test_orphan_version_gate(self):
+        multi = 'pacman -Sy --needed --noconfirm archlinux-keyring omarchy-keyring'
+        split = 'pacman -S --needed --noconfirm archlinux-keyring omarchy-keyring example-platform-keyring'
+        for keyring, version, modern in [(multi, None, True), (split, None, True),
+                                         (KEYRING, None, False), (multi, '4.0.4-1', False),
+                                         (KEYRING, '4.10.0-1', True), (KEYRING, '1:4.6.0-1', True)]:
+            with self.subTest(keyring=keyring, version=version):
+                events = [f'installed omarchy ({version})'] if version else ['upgraded jq (1 -> 2)']
+                self.log.write_text(command(0, keyring) + transaction(2, SYSTEM, events)
+                                    + transaction(4, f'{self.drop} sweep', ['removed sweep (1)'])
+                                    + transaction(6, 'pacman -Rns manual', ['removed manual (1)']))
+                attribution = {r['name']: r['attribution'] for r in rows(self.show())}
+                self.assertEqual(attribution['sweep'], 'orphan-inferred' if modern else 'nearby-uncertain')
+                self.assertEqual(attribution['manual'], 'nearby-uncertain' if modern else 'update-command')
+
+    def test_orphan_sweep_after_hooks_and_before_aur_by_log_order(self):
+        start = update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)'])
+        hook = alpm(153, "running '90-mkinitcpio-install.hook'...")
+        sweep = transaction(154, f'{self.drop} sweep', ['removed sweep (1)'], end=154)
+        aur = transaction(154, self.aur, ['upgraded pkg (1 -> 2)'], end=154)
+        for commands, attribution in [(sweep + aur, 'orphan-inferred'), (aur + sweep, 'nearby-uncertain')]:
+            with self.subTest(attribution=attribution):
+                self.log.write_text(start + hook + commands)
+                self.assertEqual(next(r for r in rows(self.show()) if r['name'] == 'sweep')['attribution'],
+                                 attribution)
+
+    def test_orphan_sweep_requires_removals_and_only_first_match(self):
+        self.log.write_text(update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)'])
+                            + transaction(10, f'{self.drop} incomplete', [], complete=False)
+                            + transaction(11, f'{self.drop} empty', [])
+                            + transaction(13, f'{self.drop} mixed', ['removed mixed (1)', 'installed added (1)'])
+                            + transaction(15, f'{self.drop} first', ['removed first (1)'])
+                            + transaction(17, f'{self.drop} second', ['removed second (1)'])
+                            + transaction(660, self.aur, ['upgraded pkg (1 -> 2)'])
+                            + transaction(2400, f'{self.drop} manual', ['removed manual (1)']))
+        attribution = {r['name']: r['attribution'] for r in rows(self.show())}
+        self.assertEqual(attribution['first'], 'orphan-inferred')
+        for name in ('mixed', 'added', 'second', 'manual'):
+            self.assertEqual(attribution[name], 'nearby-uncertain')
+
+    def test_orphan_explanations_for_omarchy_and_reboot_group(self):
+        start = update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)'])
+        sweep = transaction(13, f'{self.drop} mesa omarchy-keyring',
+                            ['removed mesa (1)', 'removed omarchy-keyring (1)'])
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated):
+                migration = ''
+                if migrated:
+                    self.marker(10)
+                    migration = transaction(10, f'{self.drop} linux omarchy-settings',
+                                            ['removed linux (1)', 'removed omarchy-settings (1)'], end=10)
+                self.log.write_text(start + migration + sweep)
+                out = self.show()
+                self.assertTrue(out['session']['rebootRequired'])
+                groups = {g['id']: g for g in out['groups']}
+                for name in ('omarchy', 'reboot'):
+                    explanation = groups[name]['explanation']
+                    self.assertIn('removed right after migrations', explanation)
+                    self.assertEqual('within the migration completion bracket' in explanation, migrated)
+                if migrated:
+                    attribution = {r['name']: r['attribution'] for r in rows(out)}
+                    self.assertEqual(attribution['linux'], 'migration-inferred')
+
+
+class Notes(CliTest):
+    api = 'https://api.github.com/repos/omacom/omarchy/'
+    stable = 'releases/tags/v4.6.0'
+    refs = 'git/matching-refs/tags/v4.6.0-rc'
+    rc = 'releases/tags/v4.6.0-rc2'
+
+    def setUp(self):
+        super().setUp()
+        self.env['NOTES_TEST_ROOT'] = str(self.root)
+        curl = self.root / 'bin/curl'
+        curl.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ['NOTES_TEST_ROOT'])
+args = sys.argv[1:]
+url = next(arg for arg in args if arg.startswith('https://'))
+with (root / 'curl.jsonl').open('a') as log:
+    print(json.dumps(args), file=log)
+config = json.loads((root / 'responses.json').read_text())
+code = config['status'].get(url, 200 if url in config['responses'] else 0)
+if code == 0:
+    sys.exit(6)
+etag = config['etags'].get(url)
+headers = f'HTTP/2 {code}\\r\\n' + (f'eTaG: {etag}\\r\\n' if etag else '') + '\\r\\n'
+Path(args[args.index('-D') + 1]).write_text(headers)
+if code == 200:
+    Path(args[args.index('-o') + 1]).write_text(json.dumps(config['responses'][url]))
+if '-w' in args:
+    assert args[args.index('-w') + 1] == '%{http_code}'
+    print(code, end='')
+if code >= 400:
+    sys.exit(22)
+""")
+        self.responses = {}
+        self.etags = {}
+        self.status_codes = {}
+        self.reply(self.stable, 'release-v4.6.0.json')
+        self.reply(self.refs, 'refs-v4.6.0-rc.json')
+        self.reply(self.rc, 'release-v4.6.0-rc2.json')
+        self.log.write_text(update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)']))
+
+    def reply(self, path, fixture):
+        self.responses[self.api + path] = json.loads((ROOT / 'test/fixtures' / fixture).read_text())
+
+    def notes(self, json_output=True):
+        (self.root / 'responses.json').write_text(json.dumps(
+            {'responses': self.responses, 'status': self.status_codes, 'etags': self.etags}))
+        return self.cli('notes', json_output=json_output)
+
+    def cache_file(self, tag='v4.6.0'):
+        return self.root / 'cache/releases' / f'{tag}.json'
+
+    def stale_cache(self, tag='v4.6.0', **fields):
+        cache = self.cache_file(tag)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        entry = json.loads(cache.read_text()) if cache.exists() else {'tag': tag, 'body': 'Cached notes'}
+        cache.write_text(json.dumps(entry | {'fetchedAt': int(time.time()) - 90000} | fields))
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root / 'curl.jsonl').read_text().splitlines()]
+
+    def urls(self):
+        return [next(arg for arg in args if arg.startswith('https://')) for args in self.calls()]
+
+    def test_stub_keeps_summary_and_candidate_notes(self):
+        notes = self.notes()
+        release, = notes['releases']
+        self.assertEqual(self.urls(), [self.api + path for path in (self.stable, self.refs, self.rc)])
+        self.assertEqual(notes['status'], 'ok')
+        self.assertEqual(release['tag'], 'v4.6.0')
+        self.assertEqual(release['summary'], self.responses[self.api + self.stable]['body'])
+        self.assertEqual(release['newsUrl'], 'https://omarchy.org/news/2026/12/omarchy-4-6/')
+        self.assertTrue(release['body'].startswith('## New in rc2\n'))
+        self.assertIn('## Highlights', release['body'])
+        self.assertEqual(release['notesFrom'],
+                         {'tag': 'v4.6.0-rc2', 'url': 'https://github.com/omacom/omarchy/releases/tag/v4.6.0-rc2'})
+        self.assertNotIn('complete', release)
+        rendered = self.notes(json_output=False)
+        self.assertLess(rendered.index('Release notes:'), rendered.index('Full notes from release candidate v4.6.0-rc2'))
+        self.assertIn('[Release notes: https://omarchy.org/news/2026/12/omarchy-4-6/]'
+                      '(https://omarchy.org/news/2026/12/omarchy-4-6/)', rendered)
+        self.assertNotIn('omarchy-4-5', rendered)
+        self.assertLess(rendered.index('the final release may differ.'), rendered.index('## New in rc2'))
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_full_stable_release_has_no_candidate_lookup(self):
+        self.log.write_text(update())
+        self.reply('releases/tags/v4.0.4', 'release-v4.0.4.json')
+        self.responses[self.api + 'releases/tags/v4.0.4']['body'] += '\nhttps://omarchy.org/news/2026/12/example/'
+        notes = self.notes()
+        self.assertEqual(notes['status'], 'ok')
+        self.assertNotIn('notesFrom', notes['releases'][0])
+        self.assertEqual(self.urls(), [self.api + 'releases/tags/v4.0.4'])
+
+    def test_45_bare_news_link_and_breaking_changes(self):
+        self.log.write_text(update(['upgraded omarchy (4.0.6-1 -> 4.5.0-1)']))
+        self.reply('releases/tags/v4.5.0', 'release-v4.5.0.json')
+        self.reply('releases/tags/v4.5.0-rc3', 'release-v4.5.0-rc3.json')
+        self.responses[self.api + 'git/matching-refs/tags/v4.5.0-rc'] = [{'ref': 'refs/tags/v4.5.0-rc3'}]
+        release, = self.notes()['releases']
+        self.assertEqual(release['newsUrl'], 'https://omarchy.org/news/2026/11/omarchy-4-5/')
+        self.assertTrue(release['body'].startswith('## Breaking changes\n'))
+
+    def test_stale_cache_revalidates_304_then_rebuilds_on_200(self):
+        stable_url = self.api + self.stable
+        self.etags[stable_url] = 'W/"first"'
+        original, = self.notes()['releases']
+        self.assertEqual(json.loads(self.cache_file().read_text())['etag'], 'W/"first"')
+        self.stale_cache()
+        self.status_codes[stable_url] = 304
+        self.assertEqual(self.notes()['releases'], [original])
+        self.assertIn('If-None-Match: W/"first"', self.calls()[-1])
+        self.assertEqual(len(self.calls()), 4)
+        self.assertGreater(json.loads(self.cache_file().read_text())['fetchedAt'], int(time.time()) - 60)
+
+        self.stale_cache()
+        self.status_codes[stable_url] = 200
+        self.etags[stable_url] = '"second"'
+        self.responses[stable_url]['body'] = '# Full stable notes\n\n- Updated release body.'
+        fresh, = self.notes()['releases']
+        self.assertEqual(fresh['body'], self.responses[stable_url]['body'])
+        self.assertFalse({'notesFrom', 'summary', 'newsUrl', 'etag', 'fetchedAt', 'complete'} & fresh.keys())
+        self.assertEqual(json.loads(self.cache_file().read_text())['etag'], '"second"')
+
+    def test_incomplete_cache_retries_rc_after_304(self):
+        stable_url = self.api + self.stable
+        self.etags[stable_url] = '"stub"'
+        candidate = self.responses.pop(self.api + self.rc)
+        self.assertEqual(self.notes()['status'], 'partial')
+        self.stale_cache()
+        self.status_codes[stable_url] = 304
+        self.assertEqual(self.notes()['message'], 'Full notes could not be fetched.')
+        self.assertIn('If-None-Match: "stub"', self.calls()[3])
+        self.assertEqual(self.urls(), [self.api + path for path in (self.stable, self.refs, self.rc)] * 2)
+        self.responses[self.api + self.rc] = candidate
+        self.assertEqual(self.notes()['status'], 'ok')
+        self.assertEqual(self.urls()[-2:], [self.api + self.refs, self.api + self.rc])
+
+    def test_legacy_cache_refresh_and_bad_etag_is_never_sent(self):
+        path = 'releases/tags/v4.0.6'
+        tag = 'v4.0.6'
+        self.log.write_text(update(['upgraded omarchy (4.0.5-1 -> 4.0.6-1)']))
+        self.reply(path, 'release-v4.0.6.json')
+        self.etags[self.api + path] = '"safe"'
+        self.stale_cache(tag)
+        cache = self.cache_file(tag)
+        cache.write_text(json.dumps({'tag': tag, 'body': 'Legacy cache'}))
+        self.assertEqual(self.notes()['releases'][0]['body'], self.responses[self.api + path]['body'])
+        self.assertEqual(json.loads(cache.read_text())['etag'], '"safe"')
+        self.stale_cache(tag, etag='"safe"\r\nX-Injected: yes')
+        self.notes()
+        self.assertEqual(len(self.calls()), 2)
+        for args in self.calls():
+            self.assertFalse(any(arg.startswith('If-None-Match:') for arg in args))
+
+    def test_stale_offline_jump_serves_cache_after_one_failed_request(self):
+        self.log.write_text(update(['upgraded omarchy (4.0.3-1 -> 4.0.6-1)']))
+        self.stale_cache('v4.0.4', etag='"old"')
+        self.stale_cache('v4.0.5', complete=False)
+        self.status_codes[self.api + 'releases/tags/v4.0.4'] = 503
+        result = self.notes()
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual([r['tag'] for r in result['releases']], ['v4.0.4', 'v4.0.5'])
+        self.assertEqual(self.urls(), [self.api + 'releases/tags/v4.0.4'])
+
+    def test_partial_stub_retries_candidate_and_trims_leading_quote(self):
+        candidate = self.responses.pop(self.api + self.rc)
+        for expected_calls in (3, 5):
+            notes = self.notes()
+            self.assertEqual(notes['status'], 'partial')
+            self.assertEqual(notes['message'], 'Full notes could not be fetched.')
+            self.assertEqual(len(self.calls()), expected_calls)
+            self.assertNotIn('notesFrom', notes['releases'][0])
+        candidate['body'] = '> Release candidate warning\n> More warning\n\nFull notes follow.'
+        self.responses[self.api + self.rc] = candidate
+        self.assertEqual(self.notes()['releases'][0]['body'], 'Full notes follow.')
+
+    def test_no_candidate_is_cached_as_complete(self):
+        self.responses[self.api + self.refs] = []
+        notes = self.notes()
+        release, = notes['releases']
+        self.assertEqual(notes['status'], 'ok')
+        self.assertEqual(notes['message'], '')
+        self.assertEqual(release['body'], self.responses[self.api + self.stable]['body'])
+        self.assertEqual(release['newsUrl'], 'https://omarchy.org/news/2026/12/omarchy-4-6/')
+        self.assertNotIn('notesFrom', release)
+        self.assertIs(json.loads(self.cache_file().read_text())['complete'], True)
+        self.assertEqual(self.notes()['releases'], [release])
+        self.assertEqual(self.urls(), [self.api + self.stable, self.api + self.refs])
+
+    def test_later_candidate_requires_a_changed_stable_description(self):
+        stable_url = self.api + self.stable
+        refs_url = self.api + self.refs
+        refs = self.responses[refs_url]
+        self.responses[refs_url] = []
+        self.etags[stable_url] = '"original"'
+        self.assertEqual(self.notes()['status'], 'ok')
+        self.responses[refs_url] = refs
+
+        self.stale_cache()
+        self.status_codes[stable_url] = 304
+        self.assertNotIn('notesFrom', self.notes()['releases'][0])
+        self.assertIn('If-None-Match: "original"', self.calls()[-1])
+        self.assertEqual(self.urls(), [stable_url, refs_url, stable_url])
+
+        self.stale_cache()
+        self.status_codes[stable_url] = 200
+        self.etags[stable_url] = '"renamed"'
+        self.responses[stable_url]['name'] = 'Renamed stable release'
+        release, = self.notes()['releases']
+        self.assertEqual(release['name'], 'Renamed stable release')
+        self.assertNotIn('notesFrom', release)
+        self.assertEqual(self.urls(), [stable_url, refs_url, stable_url, stable_url])
+
+        self.stale_cache()
+        self.etags[stable_url] = '"rewritten"'
+        self.responses[stable_url]['body'] += '\nThe release description has changed.'
+        release, = self.notes()['releases']
+        self.assertEqual(release['notesFrom']['tag'], 'v4.6.0-rc2')
+        self.assertEqual(self.urls()[-3:], [stable_url, refs_url, self.api + self.rc])
+
+    def test_failed_refs_lookup_retries_on_next_request(self):
+        refs_url = self.api + self.refs
+        for code in (0, 503):
+            self.status_codes[refs_url] = code
+            notes = self.notes()
+            self.assertEqual(notes['status'], 'partial')
+            self.assertEqual(notes['message'], 'Full notes could not be fetched.')
+            self.assertNotIn('notesFrom', notes['releases'][0])
+            self.assertIs(json.loads(self.cache_file().read_text())['complete'], False)
+        self.assertEqual(self.urls(), [self.api + self.stable, refs_url, refs_url])
+
+        del self.status_codes[refs_url]
+        self.assertEqual(self.notes()['status'], 'ok')
+        self.assertEqual(self.urls()[-2:], [refs_url, self.api + self.rc])
+
+    def test_no_candidate_does_not_stop_later_tags(self):
+        # A patch jump walks both destination tags.
+        self.log.write_text(update(['upgraded omarchy (4.6.0-1 -> 4.6.2-1)']))
+        for patch in (1, 2):
+            tag = f'v4.6.{patch}'
+            self.responses[self.api + 'releases/tags/' + tag] = {
+                'tag_name': tag, 'body': self.responses[self.api + self.stable]['body']}
+            self.responses[self.api + 'git/matching-refs/tags/' + tag + '-rc'] = []
+        notes = self.notes()
+        self.assertEqual(notes['status'], 'ok')
+        self.assertEqual([r['tag'] for r in notes['releases']], ['v4.6.1', 'v4.6.2'])
+        self.assertEqual(len(self.calls()), 4)
 
 
 if __name__ == '__main__':

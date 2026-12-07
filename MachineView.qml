@@ -124,7 +124,9 @@ Column {
             id: rowName
             anchors.left: parent.left
             width: group.nameColumn
-            text: packageRow.modelData.name + (packageRow.modelData.attribution === "migration-inferred" ? " (inferred)" : "")
+            text: packageRow.modelData.name
+              + (packageRow.modelData.attribution === "migration-inferred" || packageRow.modelData.attribution === "orphan-inferred"
+                 ? " (inferred)" : "")
             textFormat: Text.PlainText
             color: root.foreground
             wrapMode: Text.Wrap

@@ -138,7 +138,7 @@ function intakeItem(raw) {
     from: isMigration ? "" : text(raw.from, MAX_VERSION),
     to: isMigration ? "" : text(raw.to, MAX_VERSION),
     attribution: isMigration ? "" : enumValue(raw.attribution,
-      ["update-command", "migration-inferred", "nearby-uncertain"], ""),
+      ["update-command", "migration-inferred", "orphan-inferred", "nearby-uncertain"], ""),
     aur: raw.aur === true
   }
 }
@@ -243,11 +243,21 @@ function parseNotes(jsonText) {
     for (var i = 0; i < raw.releases.length && releases.length < MAX_RELEASES; i++) {
       var r = raw.releases[i]
       if (!r || typeof r !== "object") continue
+      var source = r.notesFrom
+      var sourceTag = source ? text(source.tag, MAX_SHORT) : ""
+      var sourceUrl = source ? safeUrl(source.url) : ""
+      var notesFrom = /^v\d+\.\d+\.\d+-rc\d{1,3}$/.test(sourceTag)
+        && sourceUrl === "https://github.com/omacom/omarchy/releases/tag/" + sourceTag
+        ? {tag: sourceTag, url: sourceUrl} : null
       releases.push({
         tag: text(r.tag, MAX_SHORT),
         name: text(r.name, MAX_TITLE),
         url: safeUrl(r.url),
+        newsUrl: safeNewsUrl(r.newsUrl),
         body: multiline(r.body, MAX_BODY),
+        summary: multiline(r.summary, MAX_BODY),
+        summaryBlocks: parseBlocks(r.summary),
+        notesFrom: notesFrom,
         blocks: parseBlocks(r.body)
       })
     }
@@ -271,12 +281,15 @@ function parseNotes(jsonText) {
 var MAX_BLOCKS = 400
 
 // Inline markers carry no meaning once there is no rich text to apply them to.
-// A link keeps its label and loses its URL, because the label is the sentence.
+// Keep link labels legible and display the actual destination in URL labels.
 function inlineText(value) {
   var out = String(value)
   out = out.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
   out = out.replace(/\[([^\]]*)\]\(([^)]*)\)/g, function (m, label, url) {
-    return label && label.length ? label : url
+    var href = url.trim().split(/\s+/, 1)[0]
+    if (/^https:\/\/\S+$/.test(href))
+      label = label.replace(/https?:\/\/\S+/, function (shown) { return href === shown ? shown : href })
+    return label || href
   })
   out = out.replace(/\*\*([^*]+)\*\*/g, "$1")
   out = out.replace(/__([^_]+)__/g, "$1")
@@ -338,6 +351,11 @@ function parseBlocks(body) {
 function safeUrl(value) {
   var s = text(value, 200)
   return /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]*$/.test(s) ? s : ""
+}
+
+function safeNewsUrl(value) {
+  return typeof value === "string" && value.length <= 200
+    && /^https:\/\/omarchy\.org\/news\/[0-9]{4}\/[0-9]{2}\/[a-z0-9-]+\/?$/.test(value) ? value : ""
 }
 
 // ---------------------------------------------------------------- formatting
@@ -425,7 +443,7 @@ function sessionVersion(session) {
 
 if (typeof module !== "undefined" && module.exports)
   module.exports = {
-    text: text, multiline: multiline, safeUrl: safeUrl, sentence: sentence,
+    text: text, multiline: multiline, safeUrl: safeUrl, safeNewsUrl: safeNewsUrl, sentence: sentence,
     intakeSession: intakeSession, intakeItem: intakeItem, intakeGroup: intakeGroup,
     parseSessions: parseSessions, parseShow: parseShow, parseNotes: parseNotes,
     parseStatus: parseStatus, parseRebootRequest: parseRebootRequest,

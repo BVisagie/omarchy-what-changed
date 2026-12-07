@@ -148,6 +148,10 @@ console.log('collapsed groups')
 console.log('')
 console.log('malformed payloads degrade')
 {
+  is('orphan inference is admitted',
+    M.intakeItem({ name: 'pkg', attribution: 'orphan-inferred' }).attribution, 'orphan-inferred')
+  is('unknown attribution is dropped',
+    M.intakeItem({ name: 'pkg', attribution: 'unknown' }).attribution, '')
   is('unparseable JSON', M.parseShow('not json').ok, false)
   is('and says so', M.parseShow('not json').error, 'Could not read this session.')
   is('empty string', M.parseShow('').ok, false)
@@ -170,6 +174,20 @@ console.log('links are restricted')
   is('http is refused', M.safeUrl('http://github.com/omacom/omarchy/releases/tag/v4.0.3'), '')
   is('another host is refused', M.safeUrl('https://evil.example/omacom/omarchy/x'), '')
   is('an embedded space is refused', M.safeUrl('https://github.com/a b/c/'), '')
+  is('only an Omarchy news path passes',
+    M.safeNewsUrl('https://omarchy.org/news/2026/12/omarchy-4-6/'),
+    'https://omarchy.org/news/2026/12/omarchy-4-6/')
+  for (const bad of ['https://omarchy.org.evil.test/news/2026/12/omarchy-4-6/',
+                     'https://omarchy.org/news/2026/12/omarchy-4-6/?redirect=elsewhere',
+                     'https://omarchy.org/news/2026/12/../../elsewhere',
+                     'http://omarchy.org/news/2026/12/omarchy-4-6/'])
+    is('unsafe news URL is refused: ' + bad, M.safeNewsUrl(bad), '')
+  is('a URL in the label follows the actual destination and drops the title',
+    M.inlineText('[Release notes: https://omarchy.org/news/2026/11/omarchy-4-5/](https://omarchy.org/news/2026/12/omarchy-4-6/ "Title")'),
+    'Release notes: https://omarchy.org/news/2026/12/omarchy-4-6/')
+  is('a bare news URL stays readable',
+    M.inlineText('Release notes: https://omarchy.org/news/2026/11/omarchy-4-5/'),
+    'Release notes: https://omarchy.org/news/2026/11/omarchy-4-5/')
 }
 
 console.log('')
@@ -185,7 +203,17 @@ console.log('notes intake')
   const r = M.parseNotes(JSON.stringify(notes))
   truthy('a fetched release is usable', r.ok)
   is('release keys are exactly the known set',
-    Object.keys(r.releases[0]).sort(), ['blocks', 'body', 'name', 'tag', 'url'])
+    Object.keys(r.releases[0]).sort(), ['blocks', 'body', 'name', 'newsUrl', 'notesFrom', 'summary', 'summaryBlocks', 'tag', 'url'])
+  const release = notes.releases[0]
+  release.summary = 'Summary\n\n- Item'
+  release.notesFrom = {tag: 'v4.0.3-rc2', url: release.url + '-rc2', extra: 'ignored'}
+  const summary = M.parseNotes(JSON.stringify(notes)).releases[0]
+  is('candidate provenance covers only known fields',
+    summary.notesFrom, {tag: 'v4.0.3-rc2', url: release.url + '-rc2'})
+  is('a stable summary is parsed as Markdown',
+    summary.summaryBlocks, [{type: 'p', text: 'Summary'}, {type: 'li', text: 'Item'}])
+  release.notesFrom.url = 'https://github.com/elsewhere/project/releases/tag/v4.0.3-rc2'
+  is('a candidate URL must point to the Omarchy tag', M.parseNotes(JSON.stringify(notes)).releases[0].notesFrom, null)
   is('no-jump is not renderable', M.parseNotes('{"status":"no-jump","releases":[]}').ok, false)
   is('unavailable is not renderable', M.parseNotes('{"status":"unavailable","releases":[]}').ok, false)
   is('ok with no releases is not renderable', M.parseNotes('{"status":"ok","releases":[]}').ok, false)

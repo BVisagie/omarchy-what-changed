@@ -14,8 +14,11 @@ the plugin is**, so treat them as requirements rather than preferences.
    badge, no count, no number on the widget — a single glyph or nothing.
 2. **Never runs an update.** Read-only, no sudo, no pacman lock, no key that
    starts one.
-3. **Not a poller.** No timers. Every refresh is driven by a file changing or
-   the shell restarting.
+3. **Not a poller.** No repeating or periodic timers. Every refresh comes
+   from a file change, shell startup, or an explicit IPC request. The only
+   timer is a single-shot settle delay armed by a pacman.log change, so a
+   burst of log writes costs one status check. One status process runs at
+   a time and refresh requests during that run queue a single rerun.
 4. **QML renders, the CLI knows.** No pacman, git or network calls from QML.
    Every `Process` command is a fixed argv array — never a shell string.
 5. **Honest over clever.** `unknown` beats a wrong checkmark. Anything derived
@@ -50,15 +53,17 @@ honest `unknown`.
 | `SessionHeader.qml` | The header line and the prev/next stepper |
 | `MachineView.qml` | Grouped package list. Renders what the CLI bucketed; decides nothing itself |
 | `NotesView.qml` | Release-note blocks |
-| `BarWidget.qml` | The unread marker |
+| `BarWidget.qml` | Watches the log and read marker and renders unread status |
 | `manifest.json` | Plugin manifest. Also the single source of truth for the version |
 | `test/sessions.test.sh` | CLI tests against a fixture log. No network |
 | `test/model.test.js` | Intake, sanitising and formatting tests |
 | `test/accuracy.test.py` | Accuracy acceptance checks, including the minimized real 4.0.4 fixture |
 | `test/requests.test.js` | Viewer lifecycle checks with controlled callback ordering |
-| `test/runtime.test.py` | Actual Quickshell cancellation and overlapping request checks, in an isolated offscreen shell |
+| `test/runtime.test.py` | Quickshell cancellation, overlapping requests and log watcher events in isolated offscreen shells |
 | `test/window.test.py` | Complete viewer: rendered bounds at narrow/wide sizes, larger fonts, scrolling and native close/reopen |
 | `test/fixtures/pacman.log` | A synthetic log: one full update, one thin one, plus manual pacman calls that must **not** be attributed |
+| `test/fixtures/update-4.5-to-4.6.log`, `test/fixtures/update-4.6-platform-keyring.log` | Synthetic updates modeled on the 4.6.0 scripts and migration commands |
+| `test/fixtures/release-*.json`, `test/fixtures/refs-v4.6.0-rc.json` | Upstream release excerpts and synthetic matching refs for offline notes tests |
 | `docs/` | How it works, the CLI reference and this page |
 
 ## Architecture
@@ -90,10 +95,20 @@ omarchy plugin validate .
 /usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell *.qml
 ```
 
-None of these suites touches the network — `curl` is shimmed to fail inside
-`sessions.test.sh`, so an accidental fetch shows up as a failure rather than a
-slow, flaky pass. The tests use plain scripts and Python's standard library.
-Python, Node and Quickshell are test tools; Python and Node are not runtime dependencies.
+None of these suites touches the network. The `curl` shim in
+`sessions.test.sh` rejects requests. The shim in `accuracy.test.py` serves
+fixture JSON by URL and simulates response codes and ETags. The tests use
+plain scripts and Python's standard library. Python and Node are test tools.
+
+The bar uses `FileView` with `watchChanges: true` and `preload: false` for
+pacman.log. Quickshell watches the path without reading the file into QML.
+Each log change restarts a single-shot, two-second settle timer. The bar
+checks CLI status when it fires. Shell startup, read-marker changes, and IPC
+requests trigger checks immediately. The offscreen runtime test exercises
+appends, rename-over replacement, rename-away followed by recreation, a
+burst of writes, and a read-marker change. The bar applies a result after
+both the stdout collector and process exit have finished. The two callbacks
+may arrive in either order.
 
 Runtime evidence on 1 October 2026: the isolated Quickshell test confirmed
 `running = false` sends SIGTERM. The handler exited with code 23, and stdout,
