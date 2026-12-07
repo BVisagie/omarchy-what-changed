@@ -168,14 +168,18 @@ unread when a default session exists.
 `status` is `ok`, `partial`, `no-jump` or `unavailable`. A release
 augmented with candidate notes includes the original stable Markdown in
 `summary` and a `notesFrom` object with the candidate `tag` and GitHub release
-`url`. Its `body` holds the candidate notes. If enrichment fails, the stable
-description remains in `body` and the response is partial. `newsUrl` is
-present when the stable body links to an Omarchy news post of the supported
-form. The viewer's `n` key opens the newest such link on the Release notes tab.
+`url`. Its `body` holds the candidate notes. A successful lookup with no
+matching candidate returns the stable description with status `ok`. If
+enrichment fails, the stable description remains in `body` and the response
+is partial. `newsUrl` is present when the stable body links to an Omarchy news
+post of the supported form. The viewer's `n` key opens the newest such link
+on the Release notes tab.
 
 `Model.parseNotes` parses the body and summary into blocks (`h1`–`h3`, `p`,
 `li`, `code`, `quote` and `rule`) that `NotesView.qml` renders. Explicit notes
-requests revalidate cached stable descriptions older than 24 hours. Updates
-to the stable description can change or remove these fields without a schema
-version change. RC-channel package-version formats are unverified and
-currently have no notes or compare link.
+requests revalidate cached stable descriptions older than 24 hours. For a
+cached stub with no candidate, a later candidate is picked up only if the
+stable description changes. Updates to the stable description can change
+or remove these fields without a schema version change. RC-channel
+package-version formats are unverified and currently have no notes or compare
+link.

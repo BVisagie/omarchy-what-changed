@@ -945,6 +945,65 @@ if code >= 400:
         self.responses[self.api + self.rc] = candidate
         self.assertEqual(self.notes()['releases'][0]['body'], 'Full notes follow.')
 
+    def test_no_candidate_is_cached_as_complete(self):
+        self.responses[self.api + self.refs] = []
+        notes = self.notes()
+        release, = notes['releases']
+        self.assertEqual(notes['status'], 'ok')
+        self.assertEqual(notes['message'], '')
+        self.assertEqual(release['body'], self.responses[self.api + self.stable]['body'])
+        self.assertEqual(release['newsUrl'], 'https://omarchy.org/news/2026/12/omarchy-4-6/')
+        self.assertNotIn('notesFrom', release)
+        self.assertIs(json.loads(self.cache_file().read_text())['complete'], True)
+        self.assertEqual(self.notes()['releases'], [release])
+        self.assertEqual(self.urls(), [self.api + self.stable, self.api + self.refs])
+
+    def test_later_candidate_requires_a_changed_stable_description(self):
+        stable_url = self.api + self.stable
+        refs_url = self.api + self.refs
+        refs = self.responses[refs_url]
+        self.responses[refs_url] = []
+        self.etags[stable_url] = '"original"'
+        self.assertEqual(self.notes()['status'], 'ok')
+        self.responses[refs_url] = refs
+
+        self.stale_cache()
+        self.status_codes[stable_url] = 304
+        self.assertNotIn('notesFrom', self.notes()['releases'][0])
+        self.assertIn('If-None-Match: "original"', self.calls()[-1])
+        self.assertEqual(self.urls(), [stable_url, refs_url, stable_url])
+
+        self.stale_cache()
+        self.status_codes[stable_url] = 200
+        self.etags[stable_url] = '"renamed"'
+        self.responses[stable_url]['name'] = 'Renamed stable release'
+        release, = self.notes()['releases']
+        self.assertEqual(release['name'], 'Renamed stable release')
+        self.assertNotIn('notesFrom', release)
+        self.assertEqual(self.urls(), [stable_url, refs_url, stable_url, stable_url])
+
+        self.stale_cache()
+        self.etags[stable_url] = '"rewritten"'
+        self.responses[stable_url]['body'] += '\nThe release description has changed.'
+        release, = self.notes()['releases']
+        self.assertEqual(release['notesFrom']['tag'], 'v4.6.0-rc2')
+        self.assertEqual(self.urls()[-3:], [stable_url, refs_url, self.api + self.rc])
+
+    def test_failed_refs_lookup_retries_on_next_request(self):
+        refs_url = self.api + self.refs
+        for code in (0, 503):
+            self.status_codes[refs_url] = code
+            notes = self.notes()
+            self.assertEqual(notes['status'], 'partial')
+            self.assertEqual(notes['message'], 'Full notes could not be fetched.')
+            self.assertNotIn('notesFrom', notes['releases'][0])
+            self.assertIs(json.loads(self.cache_file().read_text())['complete'], False)
+        self.assertEqual(self.urls(), [self.api + self.stable, refs_url, refs_url])
+
+        del self.status_codes[refs_url]
+        self.assertEqual(self.notes()['status'], 'ok')
+        self.assertEqual(self.urls()[-2:], [refs_url, self.api + self.rc])
+
     def test_no_candidate_does_not_stop_later_tags(self):
         # A patch jump walks both destination tags.
         self.log.write_text(update(['upgraded omarchy (4.6.0-1 -> 4.6.2-1)']))
@@ -954,7 +1013,7 @@ if code >= 400:
                 'tag_name': tag, 'body': self.responses[self.api + self.stable]['body']}
             self.responses[self.api + 'git/matching-refs/tags/' + tag + '-rc'] = []
         notes = self.notes()
-        self.assertEqual(notes['status'], 'partial')
+        self.assertEqual(notes['status'], 'ok')
         self.assertEqual([r['tag'] for r in notes['releases']], ['v4.6.1', 'v4.6.2'])
         self.assertEqual(len(self.calls()), 4)
 

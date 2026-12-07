@@ -621,18 +621,20 @@ is_release_stub() {
   ' >/dev/null <<<"$1"
 }
 
-# A successful refs response can have no matching RC. Keep the stub and let
-# the next explicit request retry, while still fetching other tags this time.
+# A successful refs lookup with no matching RC completes the stable stub.
 fetch_candidate_notes() {
   local tag="$1" stable="$2" tmp="$3" headers="$4" candidate url code
   code=$(release_request "git/matching-refs/tags/$tag-rc" "$tmp" "$headers") && [[ $code == 200 ]] || return 2
   candidate=$(jq -er --arg tag "$tag" '
-    [ .[] | .ref | strings
+    select(type == "array") | [ .[] | .ref | strings
       | select(startswith("refs/tags/" + $tag + "-rc"))
       | capture("^refs/tags/(?<tag>v[0-9]+\\.[0-9]+\\.[0-9]+-rc(?<number>[0-9]{1,3}))$")
     ] | max_by(.number | tonumber) | .tag // ""
   ' "$tmp" 2>/dev/null) || return 1
-  [[ -n $candidate ]] || return 1
+  if [[ -z $candidate ]]; then
+    jq -ce '.complete = true' <<<"$stable"
+    return
+  fi
   code=$(release_request "releases/tags/$candidate" "$tmp" "$headers") && [[ $code == 200 ]] || return 2
   url="https://github.com/$REPO/releases/tag/$candidate"
   release_payload "$candidate" "$tmp" | jq -ce --arg url "$url" --slurpfile stable <(printf '%s\n' "$stable") '
@@ -686,10 +688,14 @@ fetch_release() (
     if [[ $code == 304 && -n $body ]]; then
       body=$(jq -c --argjson now "$now" '.fetchedAt = $now' <<<"$body")
     elif [[ $code == 200 ]] && result=$(stable_release "$tag" "$tmp" "$now" "$(release_etag "$headers")"); then
-      body=$result
-      if is_release_stub "$body"; then
-        body=$(jq -c '.complete = false' <<<"$body")
+      if is_release_stub "$result"; then
+        # A new ETag can reflect metadata changes with the same description.
+        result=$(jq -c --slurpfile cached <(printf '%s\n' "$body") '
+          .complete = ($cached[0].complete == true and $cached[0].notesFrom == null
+                       and $cached[0].body == .body)
+        ' <<<"$result")
       fi
+      body=$result
     else
       [[ -n $body ]] || return 2
       printf '%s\n' "$body"
