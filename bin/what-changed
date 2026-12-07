@@ -325,10 +325,11 @@ omarchy_channel() {
 # exactly, allowing the -bin and -git suffixes that AUR builds carry.
 readonly JQ_CLASSES='
   def rebootClass:
-    test("^(linux|linux-lts|linux-zen|linux-hardened|linux-rt|linux-rt-lts|linux-omarchy|linux-t2)$")
+    test("^(linux|linux-lts|linux-zen|linux-hardened|linux-rt|linux-rt-lts|linux-omarchy|linux-t2|linux-aurora|linux-aarch64|linux-omarchy-aarch64|linux-omarchy-n1x|linux-omarchy-dtbs)$")
+    or (test("^linux-omarchy-nvidia(-|$)") and (endswith("-headers") | not))
     or test("^linux-firmware(-|$)")
     or test("^nvidia(-|$)")
-    or test("^(mesa|amdgpu)$");
+    or test("^(mesa|mesa-aurora|amdgpu|hyprland)$");
 
   def omarchyClass:
     . == "omarchy" or . == "omarchy-dev"
@@ -341,7 +342,7 @@ readonly JQ_CLASSES='
     or test("^(cursor|vscodium|neovim)(-|$)")
     or test("^(code|vim|zed|helix|emacs|nvim)(-bin|-git)?$")
     or test("^(foot|alacritty|kitty|ghostty|wezterm)(-bin|-git)?$")
-    or test("^(hyprland|hypridle|hyprlock|hyprpaper|hyprsunset|hyprpicker|quickshell|waybar|xdg-desktop-portal-hyprland)$")
+    or test("^(hypridle|hyprlock|hyprpaper|hyprsunset|hyprpicker|quickshell|waybar|xdg-desktop-portal-hyprland)$")
     or test("^(obsidian|spotify|discord|signal-desktop|telegram-desktop|slack|zoom|thunderbird|1password|bitwarden)(-|$)")
     or test("^(obs-studio|gimp|inkscape|blender|krita|vlc|mpv|steam|lutris|localsend)(-|$)")
     or test("^(mise|git|gh|lazygit|lazydocker|tmux|fastfetch)(-bin|-git)?$");

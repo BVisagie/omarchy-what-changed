@@ -262,15 +262,26 @@ class Accuracy(CliTest):
         self.assertEqual(rebooted['rebootReason'], ['linux-omarchy'])
 
     def test_kernel_families_and_classification_retention(self):
-        events = [f'upgraded filler{i} (1 -> 2)' for i in range(600)] + [
-            f'installed {n} (7.2.5-3)' for n in ['linux-omarchy', 'linux-t2', 'linux-omarchy-headers', 'linux-t2-headers', 'mesa-utils', 'linux-firmwarefake', 'nvidiafake']]
+        related = ['linux-omarchy', 'linux-t2', 'linux-aurora', 'linux-aarch64', 'linux-omarchy-aarch64',
+                   'linux-omarchy-n1x', 'linux-omarchy-dtbs', 'linux-omarchy-nvidia',
+                   'linux-omarchy-nvidia-open', 'mesa-aurora', 'hyprland']
+        unrelated = ['linux-omarchy-headers', 'linux-t2-headers', 'linux-aurora-headers',
+                     'linux-omarchy-nvidia-open-headers', 'mesa-utils', 'vulkan-aurora',
+                     'linux-firmwarefake', 'nvidiafake', 'xpadneo-dkms']
+        events = [f'upgraded filler{i} (1 -> 2)' for i in range(600)]
+        events += [f'installed {n} (7.2.5-3)' for n in related + unrelated]
+        events += ['installed quickshell (1)']
         self.log.write_text(update(events))
         out = self.show()
         reboot = next(g for g in out['groups'] if g['id'] == 'reboot')
-        self.assertEqual([r['name'] for r in reboot['items']], ['linux-omarchy', 'linux-t2'])
-        self.assertEqual(out['session']['counts']['total'], 608)
-        self.assertEqual(out['session']['counts']['omitted'], 108)
+        self.assertEqual([r['name'] for r in reboot['items']], sorted(related))
+        total = len(events) + 1  # Includes the keyring reinstall.
+        self.assertEqual(out['session']['counts']['total'], total)
+        self.assertEqual(out['session']['counts']['omitted'], total - 500)
         self.assertEqual(len(rows(out)), 500)
+        self.log.write_text(update(events[600:]))
+        apps = next(g for g in self.show()['groups'] if g['id'] == 'apps')
+        self.assertEqual([r['name'] for r in apps['items']], ['quickshell'])
 
     def test_candidate_command_forms_and_independent_aur_provenance(self):
         forms = ['pacman -S --noconfirm --needed candidate', 'pacman -S --noconfirm --needed -- candidate',
@@ -627,6 +638,7 @@ class Fixture46(CliTest):
         self.assertEqual(packages['mesa'], 'update-command')
         self.assertEqual(packages['mesa-aurora'], 'update-command')
         self.assertEqual(out['session']['nearbyCounts']['total'], 0)
+        self.assertEqual(out['session']['rebootReason'], ['linux-aurora', 'mesa', 'mesa-aurora'])
 
     def test_bare_refresh_does_not_extend_previous_session(self):
         late = transaction(1900, 'pacman -S manual', ['installed manual (1)'])
