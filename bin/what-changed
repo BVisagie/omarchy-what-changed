@@ -136,7 +136,7 @@ parse_log() {
         return index(c, "--needed") == 0
       }
       if (index(c, "pacman -D ") == 1 &&
-          index(c, "--config /etc/pacman.conf") > 0) return 1                    # yay, mark explicit
+          index(c, "--config /etc/pacman.conf") > 0) return prev_owned_aur       # yay, mark dependencies
       # update-orphan-pkgs runs `sudo pacman -Rns <orphans>`; `omarchy pkg
       # remove` always passes --noconfirm. That is the whole difference.
       if (index(c, "pacman -Rns ") == 1 && index(c, "--noconfirm") == 0) return 1
@@ -181,7 +181,7 @@ parse_log() {
       started = 1; s_start = ts; s_last = ts
       s_start_epoch = epoch_of(ts); s_last_epoch = s_start_epoch
       s_id = s_start_epoch >= 0 ? strftime("%Y%m%dT%H%M%SZ", s_start_epoch, 1) : "unknown"
-      ncmd = 0; incomplete = 0; system_end = -1
+      ncmd = 0; incomplete = 0; system_end = -1; prev_owned_aur = 0
       s_seed_package = (known_package != "" ? known_package : "omarchy")
       s_seed_version = known_version
       own_until = (s_start_epoch >= 0 ? s_start_epoch + ownwindow : 0)
@@ -215,6 +215,7 @@ parse_log() {
       system_command = own && index(cmd, "pacman -Syu ") == 1
       aur = (index(cmd, "pacman -U") == 1 &&
              (index(cmd, "/.cache/yay/") > 0 || index(cmd, "/.cache/paru/") > 0))
+      prev_owned_aur = own && (aur || index(cmd, "pacman -D ") == 1)
       have_command = 1; cmd_epoch = e; cmd_last_epoch = e; tx_end = -1
       tx_started = 0; tx_done = 0; nev = 0; delete ev
       if (own) {

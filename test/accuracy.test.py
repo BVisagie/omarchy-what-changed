@@ -382,6 +382,27 @@ class Accuracy(CliTest):
         self.assertNotIn('too-late', [r['name'] for r in rows(out)])
         self.assertNotIn('fake-orphan', [r['name'] for r in rows(out)])
 
+    def test_yay_marks_only_follow_owned_aur_commands(self):
+        install = 'pacman -S --needed --noconfirm --config /etc/pacman.conf -- omarchy/brave-origin-bin'
+        mark = 'pacman -D -q --asexplicit --noconfirm --config /etc/pacman.conf -- brave-origin-bin'
+        self.log.write_text(update() + transaction(115, install, ['installed brave-origin-bin (1)'])
+                            + command(118, mark)
+                            + transaction(1850, 'pacman -S manual', ['installed manual (1)']))
+        out = self.show()
+        self.assertEqual(out['session']['finishedAt'], stamp(3))
+        self.assertEqual([r['name'] for r in rows(out) if r['attribution'] == 'nearby-uncertain'],
+                         ['brave-origin-bin'])
+
+        aur = 'pacman -U --config /etc/pacman.conf --noconfirm /home/u/.cache/yay/pkg/file.pkg.tar.zst'
+        self.log.write_text(update() + transaction(115, aur, ['upgraded pkg (1 -> 2)'])
+                            + command(118, mark.replace('--asexplicit', '--asdeps'))
+                            + command(119, mark) + command(120, 'pacman -Q pkg') + command(121, mark))
+        out = self.show()
+        self.assertEqual(out['session']['finishedAt'], stamp(119))
+        packages = {r['name']: r for r in rows(out)}
+        self.assertTrue(packages['pkg']['aur'])
+        self.assertEqual(packages['pkg']['attribution'], 'update-command')
+
     def test_candidate_before_system_completion_remains_uncertain(self):
         self.log.write_text(transaction(0, KEYRING, []) + transaction(1, 'pacman -S before', ['installed before (1)'])
                             + transaction(4, SYSTEM, ['upgraded omarchy (4.0.3-1 -> 4.0.4-1)']))
