@@ -64,7 +64,7 @@ Column {
     Text {
       width: parent.width
       visible: root.notes && root.notes.status === "unavailable"
-      text: "Notes are fetched once per release and then cached, so this will fill in when you are back online."
+      text: "Fetched notes are cached so you can read them offline."
       textFormat: Text.PlainText
       color: root.foreground
       opacity: 0.6

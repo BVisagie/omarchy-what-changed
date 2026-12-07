@@ -42,6 +42,10 @@ responses = {
     'notes': {'status': 'ok', 'releases': [{
         'tag': 'v4.0.5', 'name': 'Release ' + 'long-title-' * 10,
         'url': 'https://github.com/omacom/omarchy/releases/tag/v4.0.5',
+        'summary': 'Release notes: https://omarchy.org/news/2026/12/example-release/',
+        'notesFrom': {'tag': 'v4.0.5-rc2',
+                      'url': 'https://github.com/omacom/omarchy/releases/tag/v4.0.5-rc2'},
+        'newsUrl': 'https://omarchy.org/news/2026/12/example-release/',
         'body': '# Improvements\n\n' + '\n'.join([
             '- SHA256: ' + '73fd4334f1f67b19' * 8,
             '- Download: https://iso.omarchy.org/' + 'long-unbroken-path' * 10,
@@ -73,7 +77,8 @@ ShellRoot {
     {width: 360, height: 220, tab: "notes", font: 18},
     {width: 640, height: 850, tab: "notes", font: 18},
     {width: 790, height: 790, tab: "machine", font: 48},
-    {width: 790, height: 790, tab: "notes", font: 48}
+    {width: 790, height: 790, tab: "notes", font: 48},
+    {width: 360, height: 790, tab: "notes", font: 48}
   ]
   Overlay {
     id: viewer
@@ -134,6 +139,11 @@ ShellRoot {
     var footerTexts = []
     textRects(footer, window.contentItem, footerTexts)
     check(footerTexts.some(function(t) { return t.text === "Esc / q close" }), "footer advertises the reader's close keys")
+    check(footerTexts.some(function(t) { return t.text === "n open release notes" }) === (viewer.tab === "notes"),
+      "news shortcut appears in the notes tab")
+    if (viewer.tab === "notes")
+      check(all.some(function(t) { return t.text === "Full notes from release candidate v4.0.5-rc2 — the final release may differ." }),
+        "notes show candidate provenance")
     if (viewport && viewport.compactHeight) {
       var p = footer.mapToItem(viewport, 0, 0)
       check(p.y >= -1 && p.y + footer.height <= viewport.height + 1, "short tile can scroll to the whole footer")

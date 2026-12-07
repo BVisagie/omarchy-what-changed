@@ -193,7 +193,8 @@ is "and stops after the first network failure" "$(wc -c <"$TMP/curl.calls" | tr 
 # Cache hits cost nothing, so they are still served after the network is known
 # to be down -- the walk stops fetching, it does not stop reporting.
 mkdir -p "$TMP/cache-partial/releases"
-cp "$ROOT/test/fixtures/release-v4.0.3.json" "$TMP/cache-partial/releases/v4.0.3.json"
+jq --argjson now "$(date +%s)" '.fetchedAt = $now' "$ROOT/test/fixtures/release-v4.0.3.json" \
+  >"$TMP/cache-partial/releases/v4.0.3.json"
 : >"$TMP/curl.calls"
 N5=$(PATH="$TMP/counting:$PATH" WHAT_CHANGED_PACMAN_LOG="$JUMP" \
      WHAT_CHANGED_CACHE_DIR="$TMP/cache-partial" "$CLI" notes --json)

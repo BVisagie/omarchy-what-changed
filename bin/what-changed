@@ -19,6 +19,7 @@ readonly MAX_ROWS=500
 OWN_WINDOW=${WHAT_CHANGED_OWN_WINDOW:-3600}
 readonly MAX_FETCH=524288      # cap on a single release body fetched from GitHub
 readonly MAX_STDOUT=524288     # cap on anything this CLI prints
+readonly RELEASE_MAX_AGE=86400
 
 PACMAN_LOG=${WHAT_CHANGED_PACMAN_LOG:-/var/log/pacman.log}
 OMARCHY_STATE=${WHAT_CHANGED_STATE_DIR:-$HOME/.local/state/omarchy}
@@ -571,11 +572,27 @@ group_session() {
 
 # Requests use validated release versions and paths, never raw log text.
 release_request() {
-  local path="$1" output="$2"
+  local path="$1" output="$2" headers="$3"
+  shift 3
   curl --silent --show-error --fail --location \
     --proto '=https' --max-redirs 1 --max-time 10 --max-filesize "$MAX_FETCH" \
-    -H 'Accept: application/vnd.github+json' \
+    -H 'Accept: application/vnd.github+json' -D "$headers" -w '%{http_code}' "$@" \
     "https://$API_HOST/repos/$REPO/$path" -o "$output" 2>/dev/null
+}
+
+valid_etag() {
+  local LC_ALL=C pattern='^(W/)?"[!-~]{1,128}"$'
+  [[ $1 =~ $pattern ]]
+}
+
+release_etag() {
+  local etag
+  # Redirects can deliver more than one header block.
+  etag=$(awk 'BEGIN {IGNORECASE=1}
+    /^HTTP\// {etag=""}
+    /^ETag:/ {sub(/\r$/, ""); sub(/^[^:]*:[ \t]*/, ""); etag=$0}
+    END {print etag}' "$1")
+  if valid_etag "$etag"; then printf '%s' "$etag"; fi
 }
 
 release_payload() {
@@ -583,6 +600,18 @@ release_payload() {
     select(.tag_name == $tag and (.body | type) == "string")
     | {tag: .tag_name, name: (.name // ""), url: (.html_url // ""), body}
   ' "$2" 2>/dev/null
+}
+
+stable_release() {
+  release_payload "$1" "$2" | jq -ce --argjson now "$3" --arg etag "$4" '
+    def newsUrl:
+      "https://omarchy\\.org/news/[0-9]{4}/[0-9]{2}/[a-z0-9-]+/?" as $url
+      | first(match("\\]\\((\($url))\\)").captures[0].string)
+        // first(match("\($url)(?=$|[\\s)>!,;]|\\.(?:\\s|$))").string) // null;
+    . + {fetchedAt: $now, etag: $etag}
+    | (.body | newsUrl) as $news
+    | if $news then .newsUrl = $news else . end
+  '
 }
 
 is_release_stub() {
@@ -594,8 +623,8 @@ is_release_stub() {
 # A successful refs response can have no matching RC. Keep the stub and let
 # the next explicit request retry, while still fetching other tags this time.
 fetch_candidate_notes() {
-  local tag="$1" stable="$2" tmp="$3" candidate url
-  release_request "git/matching-refs/tags/$tag-rc" "$tmp" || return 2
+  local tag="$1" stable="$2" tmp="$3" headers="$4" candidate url code
+  code=$(release_request "git/matching-refs/tags/$tag-rc" "$tmp" "$headers") && [[ $code == 200 ]] || return 2
   candidate=$(jq -er --arg tag "$tag" '
     [ .[] | .ref | strings
       | select(startswith("refs/tags/" + $tag + "-rc"))
@@ -603,7 +632,7 @@ fetch_candidate_notes() {
     ] | max_by(.number | tonumber) | .tag // ""
   ' "$tmp" 2>/dev/null) || return 1
   [[ -n $candidate ]] || return 1
-  release_request "releases/tags/$candidate" "$tmp" || return 2
+  code=$(release_request "releases/tags/$candidate" "$tmp" "$headers") && [[ $code == 200 ]] || return 2
   url="https://github.com/$REPO/releases/tag/$candidate"
   release_payload "$candidate" "$tmp" | jq -ce --arg url "$url" --slurpfile stable <(printf '%s\n' "$stable") '
     select(.url == $url and .body != "")
@@ -618,13 +647,20 @@ fetch_candidate_notes() {
 # Exit 2 means a failed network request. Exit 3 also signals failure but
 # includes a cached release or stable stub on stdout.
 fetch_release() (
-  local version="$1" offline="$2" cache tag body="" tmp result rc=0
+  local version="$1" offline="$2" cache tag body="" tmp headers result rc=0 now fresh=false etag code
+  local conditional=()
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   tag="v$version"
+  now=$(date +%s)
   cache="$CACHE_DIR/releases/$tag.json"
   if [[ -s $cache ]]; then
     body=$(jq -ce --arg tag "$tag" 'select(.tag == $tag and (.body | type) == "string")' "$cache" 2>/dev/null) || body=""
-    if [[ -n $body ]] && jq -e '.complete != false' >/dev/null <<<"$body"; then
+    if [[ -n $body ]] && jq -e --argjson now "$now" --argjson age "$RELEASE_MAX_AGE" '
+      .fetchedAt | type == "number" and . >= ($now - $age) and . <= $now
+    ' >/dev/null <<<"$body"; then
+      fresh=true
+    fi
+    if [[ $fresh == true ]] && jq -e '.complete != false' >/dev/null <<<"$body"; then
       printf '%s\n' "$body"
       return 0
     fi
@@ -637,18 +673,30 @@ fetch_release() (
 
   mkdir -p "$CACHE_DIR/releases" || return 1
   chmod 700 "$CACHE_DIR" "$CACHE_DIR/releases" 2>/dev/null || true
+  umask 077
   tmp=$(mktemp "$CACHE_DIR/releases/.fetch.XXXXXX") || return 1
-  trap 'rm -f -- "$tmp"' EXIT
+  headers="$tmp.headers"
+  trap 'rm -f -- "$tmp" "$headers"' EXIT
 
-  if [[ -z $body ]]; then
-    release_request "releases/tags/$tag" "$tmp" || return 2
-    body=$(release_payload "$tag" "$tmp") || return 1
-    if is_release_stub "$body"; then
-      body=$(jq -c '.complete = false' <<<"$body")
+  if [[ $fresh == false ]]; then
+    etag=$(jq -r '.etag | strings' <<<"$body")
+    if valid_etag "$etag"; then conditional=(-H "If-None-Match: $etag"); fi
+    code=$(release_request "releases/tags/$tag" "$tmp" "$headers" "${conditional[@]}") || code=""
+    if [[ $code == 304 && -n $body ]]; then
+      body=$(jq -c --argjson now "$now" '.fetchedAt = $now' <<<"$body")
+    elif [[ $code == 200 ]] && result=$(stable_release "$tag" "$tmp" "$now" "$(release_etag "$headers")"); then
+      body=$result
+      if is_release_stub "$body"; then
+        body=$(jq -c '.complete = false' <<<"$body")
+      fi
+    else
+      [[ -n $body ]] || return 2
+      printf '%s\n' "$body"
+      return 3
     fi
   fi
   if jq -e '.complete == false' >/dev/null <<<"$body"; then
-    if result=$(fetch_candidate_notes "$tag" "$body" "$tmp"); then
+    if result=$(fetch_candidate_notes "$tag" "$body" "$tmp" "$headers"); then
       body=$result
     else
       rc=$?
@@ -731,7 +779,7 @@ notes_json() {
     '. as $r | any($r[]; .complete == false) as $stub
      | { schemaVersion: 1, session: $s[0],
          status: (if $stub or $partial == 1 then "partial" else "ok" end),
-         releases: ($r | map(del(.complete))),
+         releases: ($r | map(del(.etag, .fetchedAt, .complete))),
          message: (if $stub then "Full notes could not be fetched."
                    elif $partial == 1 then "Some release notes could not be fetched." else "" end) }' <<<"$joined"
 }

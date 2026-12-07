@@ -1,0 +1,6 @@
+{
+  "body": "## Fixes\r\n\r\n- Fix updates stopping at the OpenClaw migration from 4.0.5 by @spencerbull in #14212\r\n- Fix the OpenClaw move stopping updates when you have your own OpenClaw by @emirb in #15875",
+  "html_url": "https://github.com/omacom/omarchy/releases/tag/v4.0.6",
+  "name": "v4.0.6",
+  "tag_name": "v4.0.6"
+}

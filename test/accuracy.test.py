@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -758,12 +759,24 @@ args = sys.argv[1:]
 url = next(arg for arg in args if arg.startswith('https://'))
 with (root / 'curl.jsonl').open('a') as log:
     print(json.dumps(args), file=log)
-response = json.loads((root / 'responses.json').read_text()).get(url)
-if response is None:
+config = json.loads((root / 'responses.json').read_text())
+code = config['status'].get(url, 200 if url in config['responses'] else 0)
+if code == 0:
     sys.exit(6)
-Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
+etag = config['etags'].get(url)
+headers = f'HTTP/2 {code}\\r\\n' + (f'eTaG: {etag}\\r\\n' if etag else '') + '\\r\\n'
+Path(args[args.index('-D') + 1]).write_text(headers)
+if code == 200:
+    Path(args[args.index('-o') + 1]).write_text(json.dumps(config['responses'][url]))
+if '-w' in args:
+    assert args[args.index('-w') + 1] == '%{http_code}'
+    print(code, end='')
+if code >= 400:
+    sys.exit(22)
 """)
         self.responses = {}
+        self.etags = {}
+        self.status_codes = {}
         self.reply(self.stable, 'release-v4.6.0.json')
         self.reply(self.refs, 'refs-v4.6.0-rc.json')
         self.reply(self.rc, 'release-v4.6.0-rc2.json')
@@ -773,8 +786,18 @@ Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
         self.responses[self.api + path] = json.loads((ROOT / 'test/fixtures' / fixture).read_text())
 
     def notes(self, json_output=True):
-        (self.root / 'responses.json').write_text(json.dumps(self.responses))
+        (self.root / 'responses.json').write_text(json.dumps(
+            {'responses': self.responses, 'status': self.status_codes, 'etags': self.etags}))
         return self.cli('notes', json_output=json_output)
+
+    def cache_file(self, tag='v4.6.0'):
+        return self.root / 'cache/releases' / f'{tag}.json'
+
+    def stale_cache(self, tag='v4.6.0', **fields):
+        cache = self.cache_file(tag)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        entry = json.loads(cache.read_text()) if cache.exists() else {'tag': tag, 'body': 'Cached notes'}
+        cache.write_text(json.dumps(entry | {'fetchedAt': int(time.time()) - 90000} | fields))
 
     def calls(self):
         return [json.loads(line) for line in (self.root / 'curl.jsonl').read_text().splitlines()]
@@ -789,6 +812,7 @@ Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
         self.assertEqual(notes['status'], 'ok')
         self.assertEqual(release['tag'], 'v4.6.0')
         self.assertEqual(release['summary'], self.responses[self.api + self.stable]['body'])
+        self.assertEqual(release['newsUrl'], 'https://omarchy.org/news/2026/12/omarchy-4-6/')
         self.assertTrue(release['body'].startswith('## New in rc2\n'))
         self.assertIn('## Highlights', release['body'])
         self.assertEqual(release['notesFrom'],
@@ -806,6 +830,77 @@ Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
         notes = self.notes()
         self.assertEqual(notes['status'], 'ok')
         self.assertNotIn('notesFrom', notes['releases'][0])
+        self.assertEqual(self.urls(), [self.api + 'releases/tags/v4.0.4'])
+
+    def test_45_bare_news_link_and_breaking_changes(self):
+        self.log.write_text(update(['upgraded omarchy (4.0.6-1 -> 4.5.0-1)']))
+        self.reply('releases/tags/v4.5.0', 'release-v4.5.0.json')
+        self.reply('releases/tags/v4.5.0-rc3', 'release-v4.5.0-rc3.json')
+        self.responses[self.api + 'git/matching-refs/tags/v4.5.0-rc'] = [{'ref': 'refs/tags/v4.5.0-rc3'}]
+        release, = self.notes()['releases']
+        self.assertEqual(release['newsUrl'], 'https://omarchy.org/news/2026/11/omarchy-4-5/')
+        self.assertTrue(release['body'].startswith('## Breaking changes\n'))
+
+    def test_stale_cache_revalidates_304_then_rebuilds_on_200(self):
+        stable_url = self.api + self.stable
+        self.etags[stable_url] = 'W/"first"'
+        original, = self.notes()['releases']
+        self.assertEqual(json.loads(self.cache_file().read_text())['etag'], 'W/"first"')
+        self.stale_cache()
+        self.status_codes[stable_url] = 304
+        self.assertEqual(self.notes()['releases'], [original])
+        self.assertIn('If-None-Match: W/"first"', self.calls()[-1])
+        self.assertEqual(len(self.calls()), 4)
+        self.assertGreater(json.loads(self.cache_file().read_text())['fetchedAt'], int(time.time()) - 60)
+
+        self.stale_cache()
+        self.status_codes[stable_url] = 200
+        self.etags[stable_url] = '"second"'
+        self.responses[stable_url]['body'] = '# Full stable notes\n\n- Updated release body.'
+        fresh, = self.notes()['releases']
+        self.assertEqual(fresh['body'], self.responses[stable_url]['body'])
+        self.assertFalse({'notesFrom', 'summary', 'newsUrl', 'etag', 'fetchedAt', 'complete'} & fresh.keys())
+        self.assertEqual(json.loads(self.cache_file().read_text())['etag'], '"second"')
+
+    def test_incomplete_cache_retries_rc_after_304(self):
+        stable_url = self.api + self.stable
+        self.etags[stable_url] = '"stub"'
+        candidate = self.responses.pop(self.api + self.rc)
+        self.assertEqual(self.notes()['status'], 'partial')
+        self.stale_cache()
+        self.status_codes[stable_url] = 304
+        self.assertEqual(self.notes()['message'], 'Full notes could not be fetched.')
+        self.assertIn('If-None-Match: "stub"', self.calls()[3])
+        self.assertEqual(self.urls(), [self.api + path for path in (self.stable, self.refs, self.rc)] * 2)
+        self.responses[self.api + self.rc] = candidate
+        self.assertEqual(self.notes()['status'], 'ok')
+        self.assertEqual(self.urls()[-2:], [self.api + self.refs, self.api + self.rc])
+
+    def test_legacy_cache_refresh_and_bad_etag_is_never_sent(self):
+        path = 'releases/tags/v4.0.6'
+        tag = 'v4.0.6'
+        self.log.write_text(update(['upgraded omarchy (4.0.5-1 -> 4.0.6-1)']))
+        self.reply(path, 'release-v4.0.6.json')
+        self.etags[self.api + path] = '"safe"'
+        self.stale_cache(tag)
+        cache = self.cache_file(tag)
+        cache.write_text(json.dumps({'tag': tag, 'body': 'Legacy cache'}))
+        self.assertEqual(self.notes()['releases'][0]['body'], self.responses[self.api + path]['body'])
+        self.assertEqual(json.loads(cache.read_text())['etag'], '"safe"')
+        self.stale_cache(tag, etag='"safe"\r\nX-Injected: yes')
+        self.notes()
+        self.assertEqual(len(self.calls()), 2)
+        for args in self.calls():
+            self.assertFalse(any(arg.startswith('If-None-Match:') for arg in args))
+
+    def test_stale_offline_jump_serves_cache_after_one_failed_request(self):
+        self.log.write_text(update(['upgraded omarchy (4.0.3-1 -> 4.0.6-1)']))
+        self.stale_cache('v4.0.4', etag='"old"')
+        self.stale_cache('v4.0.5', complete=False)
+        self.status_codes[self.api + 'releases/tags/v4.0.4'] = 503
+        result = self.notes()
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual([r['tag'] for r in result['releases']], ['v4.0.4', 'v4.0.5'])
         self.assertEqual(self.urls(), [self.api + 'releases/tags/v4.0.4'])
 
     def test_partial_stub_retries_candidate_and_trims_leading_quote(self):
