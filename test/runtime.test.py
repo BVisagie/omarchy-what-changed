@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Run the overlay request code in a separate offscreen Quickshell instance.
+"""Exercise overlay requests and bar watchers in offscreen Quickshell.
 
-No installed plugin or desktop configuration is modified. Timers belong only
-in this test harness, to force overlapping CLI requests and observe SIGTERM.
+The harness coordinates CLI requests and file changes in temporary directories.
 """
 import json
 import os
@@ -145,8 +144,8 @@ ShellRoot {
     if result.returncode or 'RUNTIME_OK' not in output or 'FAIL ' in output or re.search(r'\bERROR(?:\s|:)', output):
         raise SystemExit('Quickshell runtime acceptance failed')
 
-    # Load the actual bar widget and change only a temporary log. The label
-    # returned by the fixture CLI ties each watcher event to a new status run.
+    # Load the actual bar widget with a temporary log and read marker.
+    # The fixture CLI returns the log's contents and the marker's read state.
     omarchy_shell = Path(os.environ.get('OMARCHY_PATH') or '/usr/share/omarchy') / 'shell'
     for name in ('Commons', 'Ui'):
         (work / name).symlink_to(omarchy_shell / name, target_is_directory=True)
@@ -161,16 +160,22 @@ import json, os, sys
 from pathlib import Path
 assert sys.argv[1:] == ['status', '--json']
 path = Path(os.environ['WHAT_CHANGED_PACMAN_LOG'])
+marker = Path(os.environ['XDG_STATE_HOME']) / 'io.github.bvisagie.what-changed/last-read'
 if path.exists():
-    print(json.dumps({'unread': True, 'newest': {'id': 'session', 'label': path.read_text().strip()}}))
+    print(json.dumps({'unread': marker.read_text() != 'read',
+                      'newest': {'id': 'session', 'label': path.read_text().strip().splitlines()[-1]}}))
 else:
     sys.exit(1)
 ''')
     status_cli.chmod(0o755)
     log = work / 'pacman.log'
     log.write_text('start')
+    marker = work / 'state/io.github.bvisagie.what-changed/last-read'
+    marker.parent.mkdir(parents=True)
+    marker.write_text('unread')
     mutate = work / 'mutate-log.py'
     mutate.write_text('''import sys
+import time
 from pathlib import Path
 path = Path(sys.argv[1])
 action = sys.argv[2]
@@ -185,6 +190,16 @@ elif action == 'rotate':
     path.rename(path.with_suffix('.1'))
 elif action == 'recreate':
     path.write_text('recreated')
+elif action == 'burst':
+    # Keep writing past the settle interval of the first append.
+    for _ in range(24):
+        with path.open('a') as log:
+            log.write('\\ntick')
+        time.sleep(0.10)
+    with path.open('a') as log:
+        log.write('\\nsettled')
+elif action == 'marker':
+    path.write_text('read')
 ''')
     bar_qml = '''import Quickshell
 import Quickshell.Io
@@ -198,28 +213,43 @@ ShellRoot {
     {label: "start appended", message: "append", next: "replace"},
     {label: "replaced", message: "rename-over", next: "rotate"},
     {label: "", message: "rename-away", next: "recreate"},
-    {label: "recreated", message: "log recreation"}
+    {label: "recreated", message: "log recreation", next: "burst"},
+    {label: "settled", next: "marker"},
+    {label: "settled"}
   ]
   property int stage: 0
+  property int statusRuns: 0
+  property int runsBeforeBurst: 0
+  property double statusStartedAt: 0
+  property double lastLogChangeAt: 0
+  property double markerRequestedAt: 0
 
   Plugin.BarWidget {
     id: widget
   }
 
   property var logView: null
+  property var statusProcess: null
   Component.onCompleted: {
     for (let i = 0; i < widget.data.length; i++) {
       const child = widget.data[i]
-      if (child.path === runner.logPath) {
-        runner.logView = child
-        break
-      }
+      if (child.path === runner.logPath) runner.logView = child
+      if (child.command && child.command[1] === "status") runner.statusProcess = child
     }
   }
 
   Connections {
     target: runner.logView
     function onLoaded() { runner.fail("pacman.log FileView loaded") }
+    function onFileChanged() { runner.lastLogChangeAt = Date.now() }
+  }
+
+  Connections {
+    target: runner.statusProcess
+    function onStarted() {
+      runner.statusRuns++
+      runner.statusStartedAt = Date.now()
+    }
   }
 
   function fail(message) { console.error("FAIL " + message); Qt.quit(); throw new Error(message) }
@@ -235,11 +265,33 @@ ShellRoot {
     interval: 50; running: true; repeat: true
     onTriggered: {
       if (!runner.logView || runner.logView.loaded) runner.fail("log watcher must exist without loading")
+      if (!runner.statusProcess) runner.fail("status process must exist")
       const current = runner.stages[runner.stage]
+      const now = Date.now()
+      if (runner.markerRequestedAt && now - runner.markerRequestedAt > 1200)
+        runner.fail("read-marker change must refresh immediately")
       if (widget.statusActive || mutation.running || widget.sessionLabel !== current.label) return
       if (current.message) console.log("PASS bar FileView refreshes on " + current.message + " without loading")
-      if (!current.next) { console.log("BAR_WATCH_OK"); Qt.quit(); return }
-      mutation.command = ["python3", MUTATE_PATH, runner.logPath, current.next]
+      if (!current.next) {
+        if (widget.unread) return
+        console.log("PASS read-marker change refreshes immediately")
+        console.log("BAR_WATCH_OK")
+        Qt.quit()
+        return
+      }
+      if (current.next === "burst") runner.runsBeforeBurst = runner.statusRuns
+      if (current.next === "marker") {
+        if (runner.statusRuns !== runner.runsBeforeBurst + 1)
+          runner.fail("log burst must trigger exactly one status run")
+        if (runner.statusStartedAt - runner.lastLogChangeAt < 1900)
+          runner.fail("status run must wait for the log to settle")
+        // Give a repeating timer time to cause a second run.
+        if (now - runner.statusStartedAt < 2200) return
+        console.log("PASS log burst triggers one status run after settling")
+        runner.markerRequestedAt = now
+      }
+      const path = current.next === "marker" ? widget.statePath : runner.logPath
+      mutation.command = ["python3", MUTATE_PATH, path, current.next]
       runner.stage++
       mutation.running = true
     }
@@ -249,7 +301,7 @@ ShellRoot {
     (work / 'bar.qml').write_text(bar_qml)
     env['WHAT_CHANGED_PACMAN_LOG'] = str(log)
     result = subprocess.run(['qs', '--no-color', '-p', str(work / 'bar.qml')],
-                            env=env, capture_output=True, text=True, timeout=10)
+                            env=env, capture_output=True, text=True, timeout=25)
     output = result.stdout + result.stderr
     print(output)
     if result.returncode or 'BAR_WATCH_OK' not in output or re.search(r'FAIL |\bERROR(?:\s|:)', output):

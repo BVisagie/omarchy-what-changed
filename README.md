@@ -89,11 +89,11 @@ disappears the moment you open the window. It carries no badge and no count. It
 never tells you updates are available — that is `omarchy.system-update`'s job,
 and this plugin does not duplicate, clone or replace it.
 
-The widget checks recorded sessions on shell startup and when
-`/var/log/pacman.log` or the read marker changes. Omarchy 4.5 and 4.6 can
-restart the shell mid-update, before AUR packages finish. If more package
-changes land after you open the window, the icon can reappear for that same
-session. You can also request a refresh manually.
+The widget checks recorded sessions on shell startup, when the read marker
+changes, and two seconds after the last change to `/var/log/pacman.log`.
+Omarchy 4.5 and 4.6 can restart the shell mid-update, before AUR packages
+finish. If more package changes land after you open the window, the icon can
+reappear for that same session. You can also request a refresh manually.
 
 ```bash
 omarchy-shell -q io.github.bvisagie.what-changed refresh

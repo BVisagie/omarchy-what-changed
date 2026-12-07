@@ -14,9 +14,11 @@ the plugin is**, so treat them as requirements rather than preferences.
    badge, no count, no number on the widget — a single glyph or nothing.
 2. **Never runs an update.** Read-only, no sudo, no pacman lock, no key that
    starts one.
-3. **Not a poller.** No timers. The bar refreshes when a file changes, the
-   shell restarts, or the user requests a refresh through IPC. One status
-   process runs at a time and a burst of events queues a single rerun.
+3. **Not a poller.** No repeating or periodic timers. Every refresh comes
+   from a file change, shell startup, or an explicit IPC request. The only
+   timer is a single-shot settle delay armed by a pacman.log change, so a
+   burst of log writes costs one status check. One status process runs at
+   a time and refresh requests during that run queue a single rerun.
 4. **QML renders, the CLI knows.** No pacman, git or network calls from QML.
    Every `Process` command is a fixed argv array — never a shell string.
 5. **Honest over clever.** `unknown` beats a wrong checkmark. Anything derived
@@ -100,10 +102,13 @@ plain scripts and Python's standard library. Python and Node are test tools.
 
 The bar uses `FileView` with `watchChanges: true` and `preload: false` for
 pacman.log. Quickshell watches the path without reading the file into QML.
-The offscreen runtime test exercises appends, rename-over replacement, and
-rename-away followed by recreation. Each event schedules a CLI status check.
-The bar applies a result after both the stdout collector and process exit
-have finished. The two callbacks may arrive in either order.
+Each log change restarts a single-shot, two-second settle timer. The bar
+checks CLI status when it fires. Shell startup, read-marker changes, and IPC
+requests trigger checks immediately. The offscreen runtime test exercises
+appends, rename-over replacement, rename-away followed by recreation, a
+burst of writes, and a read-marker change. The bar applies a result after
+both the stdout collector and process exit have finished. The two callbacks
+may arrive in either order.
 
 Runtime evidence on 1 October 2026: the isolated Quickshell test confirmed
 `running = false` sends SIGTERM. The handler exited with code 23, and stdout,

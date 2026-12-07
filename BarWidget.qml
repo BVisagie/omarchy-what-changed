@@ -10,8 +10,9 @@ import "Model.js" as Model
 // This is not an update indicator and must never become one: it says "there
 // are notes you have not read", never "there are updates to install". That is
 // `omarchy.system-update`'s job. Hence no badge, no count, and no presence at
-// all once the newest recorded changes have been read. Refreshes come from
-// shell startup, file watcher events or an explicit IPC request.
+// all once the newest recorded changes have been read. Shell startup,
+// read-marker changes and explicit IPC refreshes request a check immediately.
+// A pacman.log change restarts a one-shot timer to check after the log settles.
 BarWidget {
   id: root
   moduleName: "io.github.bvisagie.what-changed"
@@ -121,7 +122,14 @@ BarWidget {
     watchChanges: true
     preload: false
     printErrors: false
-    onFileChanged: root.refresh()
+    onFileChanged: logSettle.restart()
+  }
+
+  Timer {
+    id: logSettle
+    interval: 2000
+    repeat: false
+    onTriggered: root.refresh()
   }
 
   BarIconButton {
