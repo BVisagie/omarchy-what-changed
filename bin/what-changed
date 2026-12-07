@@ -480,6 +480,7 @@ enrich_sessions() {
          incomplete: $s.incomplete, source: "pacman-log", isLatest: ($i == ($raw | length) - 1),
          rebootStatus: $rebootStatus, rebootRequired: ($rebootStatus == "pending"),
          rebootReason: ($rebootEvents | map(.name) | unique),
+         lastChangeEpoch: ($primary | map(.epoch | select(. >= 0)) | max // 0),
          migrations: (if $markers == null then null else $markers | map(.id) | sort end),
          counts: (($primary | counts) + {omitted: (($primary | length) - ($shown | length))}),
          nearbyCounts: (($nearby | counts) + {omitted: (($nearby | length) - ($nearbyShown | length))}),
@@ -564,7 +565,7 @@ group_session() {
             else . end
         end)
   | map(select(.id == "other" or .count > 0))
-  | {schemaVersion: $s.schemaVersion, session: ($s | del(.events, .schemaVersion, .groupCounts)), groups: .}
+  | {schemaVersion: $s.schemaVersion, session: ($s | del(.events, .schemaVersion, .groupCounts, .lastChangeEpoch)), groups: .}
   '
 }
 
@@ -786,27 +787,37 @@ notes_json() {
 
 # ------------------------------------------------------------- read marker
 
-# One line naming the newest session the user has seen. Written by the overlay
-# when it opens, read by the bar widget to decide whether it exists at all.
+# One line records the session ID and how much of that session has been read.
 # Never fatal: a machine that cannot write state still shows every view.
+session_marker() {
+  jq -r 'select(. != null) | "\(.id) \(.counts.total):\(.lastChangeEpoch)"'
+}
+
 read_marker() {
   [[ -r $MARKER ]] || return 1
-  local id
-  id=$(head -c 64 "$MARKER" 2>/dev/null | tr -d '[:space:]')
-  [[ $id =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
-  printf '%s' "$id"
+  local line pattern='^[[:blank:]]*([0-9]{8}T[0-9]{6}Z)([[:blank:]]+([0-9]{1,16}:[0-9]{1,16}))?[[:blank:]]*$'
+  line=$(head -c 64 -- "$MARKER" 2>/dev/null) || return 1
+  [[ ${line%$'\r'} =~ $pattern ]] || return 1
+  printf '%s %s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
 }
 
 write_marker() {
-  local id="$1"
-  [[ $id =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || return 1
+  local line="$1" mode=${2:-replace}
+  [[ $line =~ ^[0-9]{8}T[0-9]{6}Z\ [0-9]+:[0-9]+$ ]] || return 1
   mkdir -p "$STATE_DIR" 2>/dev/null || return 1
   chmod 700 "$STATE_DIR" 2>/dev/null || true
   local tmp
   tmp=$(mktemp "$STATE_DIR/.last-read.XXXXXX" 2>/dev/null) || return 1
-  printf '%s\n' "$id" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  printf '%s\n' "$line" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   chmod 600 "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$MARKER" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  if [[ $mode == adopt ]]; then
+    # First-run status must not replace a marker created by a concurrent reader.
+    local rc=0
+    ln -T -- "$tmp" "$MARKER" 2>/dev/null || rc=$?
+    rm -f -- "$tmp"
+    return "$rc"
+  fi
+  mv -fT -- "$tmp" "$MARKER" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
 }
 
 compare_url() {
@@ -976,7 +987,7 @@ case "$CMD" in
       emit "$(jq -c '{ schemaVersion: .schemaVersion,
                        currentRebootRequest: .currentRebootRequest,
                        defaultSessionId: .defaultSessionId,
-                       sessions: [ .sessions[] | del(.events, .groupCounts) ] }' <<<"$ALL")"
+                       sessions: [ .sessions[] | del(.events, .groupCounts, .lastChangeEpoch) ] }' <<<"$ALL")"
     else
       render_sessions_text <<<"$ALL"
     fi
@@ -998,7 +1009,7 @@ case "$CMD" in
     ;;
 
   notes)
-    session=$(pick_session "$SESSION_ARG")
+    session=$(pick_session "$SESSION_ARG" | jq -c 'del(.lastChangeEpoch)')
     out=$(notes_json "$session")
     # Release bodies are upstream prose of unbounded length. Give each an equal
     # share of the budget and mark any that were shortened.
@@ -1030,33 +1041,30 @@ case "$CMD" in
     # the newest and start quiet. A marker we cannot read means we do not know
     # what has been seen -- and claiming "all read" would swallow a real one,
     # so it counts as unread until the next open rewrites it.
-    last=""
-    if [[ -e $MARKER ]]; then
-      last=$(read_marker || printf '%s' "__unreadable__")
-    elif [[ -n $newest_id ]]; then
-      write_marker "$newest_id" && last="$newest_id"
+    if [[ ! -e $MARKER && -n $newest_id ]]; then
+      write_marker "$(session_marker <<<"$newest")" adopt || true
     fi
-
-    unread=false
-    [[ -n $newest_id && $last != "$newest_id" ]] && unread=true
-    # The sentinel is internal; the caller sees "we have no id" instead.
-    [[ $last == "__unreadable__" ]] && last=""
+    IFS=' ' read -r last fingerprint <<<"$(read_marker || true)"
 
     out=$(jq -nc --argjson currentRebootRequest "$(jq .currentRebootRequest <<<"$ALL")" \
                  --argjson schema "$SCHEMA_VERSION" --argjson newest "$newest" \
-                 --arg last "$last" --argjson unread "$unread" \
-      '{ schemaVersion: $schema,
+                 --arg last "$last" --arg fingerprint "$fingerprint" \
+      '(if $fingerprint == "" then null else
+          ($fingerprint | split(":") | map(tonumber)) as $parts
+          | {total: $parts[0], lastChangeEpoch: $parts[1]} end) as $read
+       | { schemaVersion: $schema,
          newest: (if $newest == null then null
-                  else ($newest | del(.events, .groupCounts)) end),
-         lastRead: $last, currentRebootRequest: $currentRebootRequest,
-         unread: $unread }')
+                  else ($newest | del(.events, .groupCounts, .lastChangeEpoch)) end),
+         lastRead: $last, lastReadFingerprint: $read, currentRebootRequest: $currentRebootRequest,
+         unread: ($newest != null and ($newest.id != $last or ($read != null and
+                   ($newest.counts.total > $read.total or $newest.lastChangeEpoch > $read.lastChangeEpoch)))) }')
 
     if (( JSON )); then
       emit "$out"
     elif [[ $newest_id == "" ]]; then
       if (( SESSION_COUNT > 0 )); then echo "No package changes or incomplete transactions recorded."
       else echo "No update sessions yet."; fi
-    elif [[ $unread == true ]]; then
+    elif [[ $(jq -r '.unread' <<<"$out") == true ]]; then
       jq -r '"Unread: \(.newest.label)  \(.newest.omarchy.to)"' <<<"$out"
     else
       jq -r '"Latest recorded session already read: \(.newest.label)"' <<<"$out"
@@ -1068,8 +1076,8 @@ case "$CMD" in
     # every open and must not care whether state is writable.
     if (( SESSION_COUNT > 0 )); then
       if [[ -z $SESSION_ARG || $SESSION_ARG == latest ]]; then
-        target=$(jq -r '.id // empty' <<<"$DEFAULT_SESSION")
-      else target=$(jq -r '.id' <<<"$(pick_session "$SESSION_ARG")"); fi
+        target=$(session_marker <<<"$DEFAULT_SESSION")
+      else target=$(pick_session "$SESSION_ARG" | session_marker); fi
       if [[ -n $target ]]; then write_marker "$target" || true; fi
     fi
     exit 0

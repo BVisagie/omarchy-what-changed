@@ -10,8 +10,8 @@ import "Model.js" as Model
 // This is not an update indicator and must never become one: it says "there
 // are notes you have not read", never "there are updates to install". That is
 // `omarchy.system-update`'s job. Hence no badge, no count, and no presence at
-// all once the newest session has been read -- and hence no Timer anywhere in
-// this file: this release refreshes at shell startup and read-marker changes.
+// all once the newest recorded changes have been read. Refreshes come from
+// shell startup, file watcher events or an explicit IPC request.
 BarWidget {
   id: root
   moduleName: "io.github.bvisagie.what-changed"
@@ -21,6 +21,11 @@ BarWidget {
   property bool unread: false
   property string sessionLabel: ""
   property string sessionJump: ""
+  property bool statusActive: false
+  property bool pending: false
+  property bool stdoutDone: false
+  property bool exitDone: false
+  property int exitCode: 0
 
   readonly property string cli:
     decodeURIComponent(String(Qt.resolvedUrl("bin/what-changed")).replace(/^file:\/\//, ""))
@@ -36,8 +41,24 @@ BarWidget {
   implicitHeight: visible ? button.implicitHeight : 0
 
   function refresh() {
-    statusProc.running = false
+    if (root.statusActive) root.pending = true
+    else root.startStatus()
+  }
+
+  function startStatus() {
+    root.statusActive = true
+    root.pending = false
+    root.stdoutDone = false
+    root.exitDone = false
     statusProc.running = true
+  }
+
+  function finishStatus() {
+    if (!root.stdoutDone || !root.exitDone) return
+    root.applyStatus(root.exitCode === 0 ? statusOutput.text : "")
+    // Let Quickshell finish processing the exit before starting the rerun.
+    if (root.pending) Qt.callLater(root.startStatus)
+    else root.statusActive = false
   }
 
   function openOverlay() {
@@ -58,8 +79,7 @@ BarWidget {
 
   Component.onCompleted: root.refresh()
 
-  // Manual refresh also covers failed updates, SSH/TTY runs without a shell
-  // restart, and upstream restarting before later package steps finish.
+  // An explicit check is also available through IPC.
   //   omarchy-shell -q io.github.bvisagie.what-changed refresh
   IpcHandler {
     target: "io.github.bvisagie.what-changed"
@@ -73,26 +93,35 @@ BarWidget {
     id: statusProc
     command: [root.cli, "status", "--json"]
     stdout: StdioCollector {
+      id: statusOutput
       waitForEnd: true
-      onStreamFinished: root.applyStatus(text)
+      onStreamFinished: {
+        root.stdoutDone = true
+        root.finishStatus()
+      }
     }
     onExited: function (code) {
-      // No log, no sessions, no plugin state: stay out of the bar rather than
-      // show something the user cannot act on.
-      if (code !== 0) root.unread = false
+      root.exitCode = code
+      root.exitDone = true
+      root.finishStatus()
     }
   }
 
-  // Opening the overlay marks the newest session read, clearing the icon on
-  // that write. Shell startup is the other refresh point. Stable restarts near
-  // the end of an update; inspected upstream restarts before the later steps,
-  // which need a manual refresh in this accuracy release.
+  // Opening the overlay marks the newest session read.
   FileView {
     path: root.statePath
     watchChanges: true
     printErrors: false
     onFileChanged: root.refresh()
     onLoaded: root.refresh()
+  }
+
+  FileView {
+    path: Quickshell.env("WHAT_CHANGED_PACMAN_LOG") || "/var/log/pacman.log"
+    watchChanges: true
+    preload: false
+    printErrors: false
+    onFileChanged: root.refresh()
   }
 
   BarIconButton {

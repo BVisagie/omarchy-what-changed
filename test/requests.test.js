@@ -148,4 +148,47 @@ check('all-no-op history remains viewable', () => assert.equal(root.currentSessi
 root.onSessionsRead(JSON.stringify({sessions: [{id: 'legacy'}]}))
 check('older CLI payloads still open the newest session', () => assert.equal(root.currentSession.id, 'legacy'))
 root.cancelRequests()
+
+const barSource = fs.readFileSync(require.resolve('../BarWidget.qml'), 'utf8')
+const barMethods = barSource.slice(barSource.indexOf('  function refresh('), barSource.indexOf('  function openOverlay('))
+const barRuns = []
+const scheduled = []
+const applied = []
+const bar = {statusActive: false, pending: false, stdoutDone: false, exitDone: false, exitCode: 0,
+  applyStatus(out) { applied.push(out) }}
+const statusOutput = {text: ''}
+const statusProc = {set running(value) { assert.equal(value, true); barRuns.push(value) }}
+const barContext = vm.createContext({root: bar, statusOutput, statusProc, Qt: {callLater(fn) { scheduled.push(fn) }}})
+vm.runInContext(barMethods, barContext)
+for (const name of ['refresh', 'startStatus', 'finishStatus']) bar[name] = barContext[name]
+
+check('bar coalesces refresh bursts while waiting for stdout after exit', () => {
+  bar.refresh()
+  bar.refresh()
+  bar.refresh()
+  assert.equal(barRuns.length, 1)
+  bar.exitDone = true
+  bar.finishStatus()
+  assert.deepEqual(applied, [])
+  assert.deepEqual(scheduled, [])
+  bar.refresh()
+  statusOutput.text = 'first'
+  bar.stdoutDone = true
+  bar.finishStatus()
+  assert.deepEqual(applied, ['first'])
+  assert.equal(scheduled.length, 1)
+  scheduled.shift()()
+  assert.equal(barRuns.length, 2)
+})
+check('bar waits for exit after stdout and applies one result per run', () => {
+  statusOutput.text = 'second'
+  bar.stdoutDone = true
+  bar.finishStatus()
+  assert.deepEqual(applied, ['first'])
+  bar.exitDone = true
+  bar.finishStatus()
+  assert.deepEqual(applied, ['first', 'second'])
+  assert.equal(bar.statusActive, false)
+  assert.equal(scheduled.length, 0)
+})
 console.log(pass + ' passed, 0 failed')

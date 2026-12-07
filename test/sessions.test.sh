@@ -247,6 +247,10 @@ is "newest is the newest session"        "$(jq -r '.newest.id' <<<"$S")" "202609
 is "the marker directory is private"     "$(stat -c '%a' "$TMP/marker")" "700"
 is "the marker file is private"          "$(stat -c '%a' "$TMP/marker/last-read")" "600"
 is "status carries no event payload"     "$(jq -r '.newest | has("events")' <<<"$S")" "false"
+is "first-run adoption records a fingerprint" \
+  "$(jq -r '.lastReadFingerprint.total == .newest.counts.total and .lastReadFingerprint.lastChangeEpoch > 0' <<<"$S")" "true"
+is "the on-disk fingerprint follows the bare session id" \
+  "$(cat "$TMP/marker/last-read")" "$(jq -r '"\(.lastRead) \(.lastReadFingerprint.total):\(.lastReadFingerprint.lastChangeEpoch)"' <<<"$S")"
 
 "$CLI" mark-read 20260908T184129Z
 is "an older session read means unread"  "$("$CLI" status --json | jq -r '.unread')" "true"
@@ -254,6 +258,8 @@ is "an older session read means unread"  "$("$CLI" status --json | jq -r '.unrea
 is "marking the newest read goes quiet"  "$("$CLI" status --json | jq -r '.unread')" "false"
 "$CLI" mark-read; "$CLI" mark-read
 is "mark-read is idempotent"             "$("$CLI" status --json | jq -r '.unread')" "false"
+printf '20260909T063521Z\n' >"$TMP/marker/last-read"
+is "a legacy marker still marks the session read" "$("$CLI" status --json | jq -r '.unread')" "false"
 
 printf 'not-a-session-id\n' >"$TMP/marker/last-read"
 is "a marker naming nothing known is unread" "$("$CLI" status --json | jq -r '.unread')" "true"

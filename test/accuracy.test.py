@@ -223,6 +223,7 @@ class Accuracy(CliTest):
                 self.assertEqual(status['newest'], failed_session)
                 self.cli('mark-read', json_output=False)
                 self.assertFalse(self.cli('status')['unread'])
+                self.assertEqual((self.root / 'read/last-read').read_text(), failed_session['id'] + ' 0:0\n')
 
     def test_keyring_like_commands_do_not_start_sessions(self):
         for argv in ['pacman -Sy --needed --noconfirm omarchy-keyring',
@@ -609,7 +610,36 @@ class Accuracy(CliTest):
         self.assertEqual(self.show()['currentRebootRequest'], 'unknown')
         marker.unlink()
         self.assertEqual(self.show()['currentRebootRequest'], 'absent')
-        self.assertEqual((self.root / 'read/last-read').read_text(), '20260916T055719Z\n')
+        self.assertEqual((self.root / 'read/last-read').read_text(), f'20260916T055719Z 2:{BASE + 2}\n')
+
+    def test_read_fingerprint_detects_same_second_and_later_growth(self):
+        arch = command(0, KEYRING)
+        original = arch + transaction(2, SYSTEM, ['installed first (1)'])
+        self.log.write_text(original)
+        status = self.cli('status')
+        session_id = status['newest']['id']
+        marker = self.root / 'read/last-read'
+        self.assertEqual(marker.read_text(), f'{session_id} 1:{BASE + 2}\n')
+        self.assertEqual(status['lastRead'], session_id)
+        self.assertEqual(status['lastReadFingerprint'], {'total': 1, 'lastChangeEpoch': BASE + 2})
+        self.assertNotIn('lastChangeEpoch', status['newest'])
+
+        # A second primary row in the same second grows only the count.
+        self.log.write_text(arch + transaction(2, SYSTEM, ['installed first (1)', 'installed second (1)']))
+        self.assertTrue(self.cli('status')['unread'])
+        marker.write_text(f' {session_id} \r\n')
+        legacy = self.cli('status')
+        self.assertFalse(legacy['unread'])
+        self.assertIsNone(legacy['lastReadFingerprint'])
+        self.cli('mark-read', json_output=False)
+        self.assertEqual(marker.read_text(), f'{session_id} 2:{BASE + 2}\n')
+
+        # If retained rows shrink, a newer event alone also makes it unread.
+        self.log.write_text(arch + transaction(4, SYSTEM, ['installed late (1)']))
+        self.assertTrue(self.cli('status')['unread'])
+        self.assertNotIn('lastChangeEpoch', self.cli('sessions')['sessions'][0])
+        self.assertNotIn('lastChangeEpoch', self.show()['session'])
+        self.assertNotIn('lastChangeEpoch', self.cli('notes')['session'])
 
 
 class Fixture46(CliTest):
