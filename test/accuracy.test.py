@@ -850,6 +850,9 @@ if code >= 400:
         self.assertNotIn('complete', release)
         rendered = self.notes(json_output=False)
         self.assertLess(rendered.index('Release notes:'), rendered.index('Full notes from release candidate v4.6.0-rc2'))
+        self.assertIn('[Release notes: https://omarchy.org/news/2026/12/omarchy-4-6/]'
+                      '(https://omarchy.org/news/2026/12/omarchy-4-6/)', rendered)
+        self.assertNotIn('omarchy-4-5', rendered)
         self.assertLess(rendered.index('the final release may differ.'), rendered.index('## New in rc2'))
         self.assertEqual(len(self.calls()), 3)
 

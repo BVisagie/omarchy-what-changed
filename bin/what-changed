@@ -916,15 +916,23 @@ render_show_text() {
 }
 
 render_notes_text() {
+  # A link whose label shows a different URL than it points to (the v4.6.0
+  # stub's "Release notes" link) gets its target in the label, as the viewer
+  # does in Model.inlineText.
   jq -r '
+    def links:
+      gsub("\\[(?<label>[^\\]]*)\\]\\((?<url>[^)]*)\\)";
+        (.url | capture("^\\s*(?<h>\\S*)").h) as $h
+        | "[" + (if ($h | test("^https://\\S+$")) then .label | sub("https?://\\S+"; $h)
+                 else .label end) + "](" + .url + ")");
     .session as $s
     | if .status == "no-jump" or .status == "unavailable" then .message
       else ( .releases[]
              | "── \(.name // .tag) ──────────────────────────────────────",
                "\(.url)", "",
-               (if .notesFrom then .summary, "",
+               (if .notesFrom then (.summary // "" | links), "",
                  "Full notes from release candidate \(.notesFrom.tag) — the final release may differ.", ""
-                 else empty end), (.body // ""), "" ),
+                 else empty end), (.body // "" | links), "" ),
              (if .status == "partial" then .message else empty end)
       end
   '
