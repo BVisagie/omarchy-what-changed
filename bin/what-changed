@@ -569,42 +569,98 @@ group_session() {
 
 # ------------------------------------------------------------ release notes
 
-# Release bodies retain the 1.0 cache behavior in this accuracy release. Tags
-# are immutable, but descriptions can be edited; revalidation is future work.
-# Requests use only validated release versions, never raw log text.
-fetch_release() {
-  local version="$1" cache
+# Requests use validated release versions and paths, never raw log text.
+release_request() {
+  local path="$1" output="$2"
+  curl --silent --show-error --fail --location \
+    --proto '=https' --max-redirs 1 --max-time 10 --max-filesize "$MAX_FETCH" \
+    -H 'Accept: application/vnd.github+json' \
+    "https://$API_HOST/repos/$REPO/$path" -o "$output" 2>/dev/null
+}
+
+release_payload() {
+  jq -ce --arg tag "$1" '
+    select(.tag_name == $tag and (.body | type) == "string")
+    | {tag: .tag_name, name: (.name // ""), url: (.html_url // ""), body}
+  ' "$2" 2>/dev/null
+}
+
+is_release_stub() {
+  jq -e '.body | contains("https://omarchy.org/news/") and
+    (test("(^|\\n)( {0,3}#{1,6}[\\t ]|[\\t ]*([-*+]|[0-9]+[.)])[\\t ]|\\S[^\\n]*\\n {0,3}(=+|-+)[\\t ]*\\r?(\\n|$))") | not)
+  ' >/dev/null <<<"$1"
+}
+
+# A successful refs response can have no matching RC. Keep the stub and let
+# the next explicit request retry, while still fetching other tags this time.
+fetch_candidate_notes() {
+  local tag="$1" stable="$2" tmp="$3" candidate url
+  release_request "git/matching-refs/tags/$tag-rc" "$tmp" || return 2
+  candidate=$(jq -er --arg tag "$tag" '
+    [ .[] | .ref | strings
+      | select(startswith("refs/tags/" + $tag + "-rc"))
+      | capture("^refs/tags/(?<tag>v[0-9]+\\.[0-9]+\\.[0-9]+-rc(?<number>[0-9]{1,3}))$")
+    ] | max_by(.number | tonumber) | .tag // ""
+  ' "$tmp" 2>/dev/null) || return 1
+  [[ -n $candidate ]] || return 1
+  release_request "releases/tags/$candidate" "$tmp" || return 2
+  url="https://github.com/$REPO/releases/tag/$candidate"
+  release_payload "$candidate" "$tmp" | jq -ce --arg url "$url" --slurpfile stable <(printf '%s\n' "$stable") '
+    select(.url == $url and .body != "")
+    | (.body | gsub("\\r\\n?"; "\n")) as $body
+    | (first($body | match("(^|\\n)## ")) // null) as $heading
+    | $stable[0] + {summary: $stable[0].body, notesFrom: {tag, url}, complete: true,
+       body: (if $heading then $body[$heading.offset:] | ltrimstr("\n")
+              else $body | sub("\\A(>[^\\n]*(\\n|$))*\\n*"; "") end)}
+  '
+}
+
+# Exit 2 means a failed network request. Exit 3 also signals failure but
+# includes a cached release or stable stub on stdout.
+fetch_release() (
+  local version="$1" offline="$2" cache tag body="" tmp result rc=0
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  cache="$CACHE_DIR/releases/v$version.json"
-
-  if [[ -s $cache ]]; then cat "$cache"; return 0; fi
-
-  mkdir -p "$CACHE_DIR/releases"
-  chmod 700 "$CACHE_DIR" "$CACHE_DIR/releases" 2>/dev/null || true
-
-  local tmp body
-  tmp=$(mktemp "$CACHE_DIR/releases/.fetch.XXXXXX") || return 1
-  # shellcheck disable=SC2064
-  trap "rm -f '$tmp'" RETURN
-
-  # 2 means "the network said no", which the caller uses to stop walking the
-  # rest of the tags. Offline, one 10s timeout is the honest cost of finding
-  # out; twenty of them is a hung notes tab.
-  if ! curl --silent --show-error --fail --location \
-        --proto '=https' --max-redirs 1 --max-time 10 \
-        --max-filesize "$MAX_FETCH" \
-        -H 'Accept: application/vnd.github+json' \
-        "https://$API_HOST/repos/$REPO/releases/tags/v$version" -o "$tmp" 2>/dev/null; then
-    return 2
+  tag="v$version"
+  cache="$CACHE_DIR/releases/$tag.json"
+  if [[ -s $cache ]]; then
+    body=$(jq -ce --arg tag "$tag" 'select(.tag == $tag and (.body | type) == "string")' "$cache" 2>/dev/null) || body=""
+    if [[ -n $body ]] && jq -e '.complete != false' >/dev/null <<<"$body"; then
+      printf '%s\n' "$body"
+      return 0
+    fi
+  fi
+  if (( offline )); then
+    [[ -n $body ]] || return 2
+    printf '%s\n' "$body"
+    return 3
   fi
 
-  body=$(jq -c '{ tag: (.tag_name // ""), name: (.name // ""),
-                  url: (.html_url // ""), body: (.body // "") }' "$tmp" 2>/dev/null) || return 1
-  [[ -n $body && $body != null ]] || return 1
-  printf '%s\n' "$body" >"$cache"
-  chmod 600 "$cache" 2>/dev/null || true
+  mkdir -p "$CACHE_DIR/releases" || return 1
+  chmod 700 "$CACHE_DIR" "$CACHE_DIR/releases" 2>/dev/null || true
+  tmp=$(mktemp "$CACHE_DIR/releases/.fetch.XXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+
+  if [[ -z $body ]]; then
+    release_request "releases/tags/$tag" "$tmp" || return 2
+    body=$(release_payload "$tag" "$tmp") || return 1
+    if is_release_stub "$body"; then
+      body=$(jq -c '.complete = false' <<<"$body")
+    fi
+  fi
+  if jq -e '.complete == false' >/dev/null <<<"$body"; then
+    if result=$(fetch_candidate_notes "$tag" "$body" "$tmp"); then
+      body=$result
+    else
+      rc=$?
+    fi
+  fi
+  # The same-directory rename keeps concurrent readers on a whole release.
+  if printf '%s\n' "$body" >"$tmp"; then
+    mv -f -- "$tmp" "$cache"
+  fi
   printf '%s\n' "$body"
-}
+  if (( rc == 2 )); then return 3; fi
+)
 
 # A supported release may carry a numeric pacman pkgrel, never a dev suffix.
 release_version() {
@@ -656,14 +712,9 @@ notes_json() {
   while IFS= read -r tag; do
     [[ -n $tag ]] || continue
     local rel
-    if (( offline )) && [[ ! -s $CACHE_DIR/releases/v$tag.json ]]; then missing=1; continue; fi
-    rc=0; rel=$(fetch_release "$tag") || rc=$?
-    if (( rc == 0 )); then
-      releases+=("$rel")
-    else
-      missing=1
-      if (( rc == 2 )); then offline=1; fi
-    fi
+    rc=0; rel=$(fetch_release "$tag" "$offline") || rc=$?
+    if (( rc == 0 || rc == 3 )); then releases+=("$rel"); else missing=1; fi
+    if (( rc == 2 || rc == 3 )); then offline=1; fi
   done <<<"$tags"
 
   local joined
@@ -676,11 +727,13 @@ notes_json() {
     return 0
   fi
 
-  jq -n --argjson s "$session" --argjson r "$joined" --argjson partial "$missing" \
-    '{ schemaVersion: 1, session: $s,
-       status: (if $partial == 1 then "partial" else "ok" end),
-       releases: $r,
-       message: (if $partial == 1 then "Some release notes could not be fetched." else "" end) }'
+  jq --slurpfile s <(printf '%s\n' "$session") --argjson partial "$missing" \
+    '. as $r | any($r[]; .complete == false) as $stub
+     | { schemaVersion: 1, session: $s[0],
+         status: (if $stub or $partial == 1 then "partial" else "ok" end),
+         releases: ($r | map(del(.complete))),
+         message: (if $stub then "Full notes could not be fetched."
+                   elif $partial == 1 then "Some release notes could not be fetched." else "" end) }' <<<"$joined"
 }
 
 # ------------------------------------------------------------- read marker
@@ -803,7 +856,10 @@ render_notes_text() {
     | if .status == "no-jump" or .status == "unavailable" then .message
       else ( .releases[]
              | "── \(.name // .tag) ──────────────────────────────────────",
-               "\(.url)", "", (.body // ""), "" ),
+               "\(.url)", "",
+               (if .notesFrom then .summary, "",
+                 "Full notes from release candidate \(.notesFrom.tag) — the final release may differ.", ""
+                 else empty end), (.body // ""), "" ),
              (if .status == "partial" then .message else empty end)
       end
   '

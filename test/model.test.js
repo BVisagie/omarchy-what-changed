@@ -189,7 +189,17 @@ console.log('notes intake')
   const r = M.parseNotes(JSON.stringify(notes))
   truthy('a fetched release is usable', r.ok)
   is('release keys are exactly the known set',
-    Object.keys(r.releases[0]).sort(), ['blocks', 'body', 'name', 'tag', 'url'])
+    Object.keys(r.releases[0]).sort(), ['blocks', 'body', 'name', 'notesFrom', 'summary', 'summaryBlocks', 'tag', 'url'])
+  const release = notes.releases[0]
+  release.summary = 'Summary\n\n- Item'
+  release.notesFrom = {tag: 'v4.0.3-rc2', url: release.url + '-rc2', extra: 'ignored'}
+  const summary = M.parseNotes(JSON.stringify(notes)).releases[0]
+  is('candidate provenance covers only known fields',
+    summary.notesFrom, {tag: 'v4.0.3-rc2', url: release.url + '-rc2'})
+  is('a stable summary is parsed as Markdown',
+    summary.summaryBlocks, [{type: 'p', text: 'Summary'}, {type: 'li', text: 'Item'}])
+  release.notesFrom.url = 'https://github.com/elsewhere/project/releases/tag/v4.0.3-rc2'
+  is('a candidate URL must point to the Omarchy tag', M.parseNotes(JSON.stringify(notes)).releases[0].notesFrom, null)
   is('no-jump is not renderable', M.parseNotes('{"status":"no-jump","releases":[]}').ok, false)
   is('unavailable is not renderable', M.parseNotes('{"status":"unavailable","releases":[]}').ok, false)
   is('ok with no releases is not renderable', M.parseNotes('{"status":"ok","releases":[]}').ok, false)

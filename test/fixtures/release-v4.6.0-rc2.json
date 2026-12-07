@@ -1,0 +1,6 @@
+{
+  "body": "> **⚠️ This is a release candidate, not a final release.** Expect bugs, rough edges, and the occasional thing that breaks outright. Run it on a test machine, or make sure you have a working backup (or a snapshot you know how to roll back to) before you upgrade a machine you depend on.\r\n\r\nOmarchy 4.6 brings open models home. Your coding agents can now run on a model that lives entirely on your own machine, or on another machine on your tailnet, set up right from the agents panel. The same local models make pictures in Fantasi and endless music in Flowtunes.\r\n## New in rc2\r\n\r\n- **Omarchy boot splash and greetd login screen:** Replaces Plymouth and SDDM with Omarchy's own boot splash (with `systemd-boot` and HiDPI support) and greetd login screen, fading directly from desktop to logo on shutdown and reboot.\r\n\r\n## Highlights\r\n\r\n- **Local models for your agents:** Open the agents panel with Super + Ctrl + X, or run `omarchy models use best text`, and Omarchy installs a catalog model that fits your machine in a locked-down container with no network; they open in Pi (now shipped with Omarchy), can be shared over Tailscale, and two cabled DGX Sparks can run a model together.",
+  "html_url": "https://github.com/omacom/omarchy/releases/tag/v4.6.0-rc2",
+  "name": "v4.6.0-rc2",
+  "tag_name": "v4.6.0-rc2"
+}

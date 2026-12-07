@@ -106,7 +106,10 @@ Column {
       }
 
       Repeater {
-        model: release.modelData.blocks
+        model: release.modelData.summaryBlocks.concat(release.modelData.notesFrom
+          ? [{type: "quote", text: "Full notes from release candidate " + release.modelData.notesFrom.tag
+              + " — the final release may differ."}]
+          : [], release.modelData.blocks)
 
         delegate: Item {
           id: block

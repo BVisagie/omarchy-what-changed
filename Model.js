@@ -243,11 +243,20 @@ function parseNotes(jsonText) {
     for (var i = 0; i < raw.releases.length && releases.length < MAX_RELEASES; i++) {
       var r = raw.releases[i]
       if (!r || typeof r !== "object") continue
+      var source = r.notesFrom
+      var sourceTag = source ? text(source.tag, MAX_SHORT) : ""
+      var sourceUrl = source ? safeUrl(source.url) : ""
+      var notesFrom = /^v\d+\.\d+\.\d+-rc\d{1,3}$/.test(sourceTag)
+        && sourceUrl === "https://github.com/omacom/omarchy/releases/tag/" + sourceTag
+        ? {tag: sourceTag, url: sourceUrl} : null
       releases.push({
         tag: text(r.tag, MAX_SHORT),
         name: text(r.name, MAX_TITLE),
         url: safeUrl(r.url),
         body: multiline(r.body, MAX_BODY),
+        summary: multiline(r.summary, MAX_BODY),
+        summaryBlocks: parseBlocks(r.summary),
+        notesFrom: notesFrom,
         blocks: parseBlocks(r.body)
       })
     }

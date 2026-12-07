@@ -1,0 +1,7 @@
+[
+  {"_comment": "Synthetic GitHub matching-refs response modeled on the v4.6.0 RC tags, with invalid refs for rejection tests.", "ref": "refs/tags/v4.6.0-rc2"},
+  {"ref": "refs/tags/v4.6.0-rc1"},
+  {"ref": "refs/tags/v4.6.0-rc9999"},
+  {"ref": "refs/tags/v4.6.0-rc9-invalid"},
+  {"ref": "refs/tags/v4.6.1-rc9"}
+]

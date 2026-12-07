@@ -740,5 +740,99 @@ class Fixture46(CliTest):
                     self.assertEqual(attribution['linux'], 'migration-inferred')
 
 
+class Notes(CliTest):
+    api = 'https://api.github.com/repos/omacom/omarchy/'
+    stable = 'releases/tags/v4.6.0'
+    refs = 'git/matching-refs/tags/v4.6.0-rc'
+    rc = 'releases/tags/v4.6.0-rc2'
+
+    def setUp(self):
+        super().setUp()
+        self.env['NOTES_TEST_ROOT'] = str(self.root)
+        curl = self.root / 'bin/curl'
+        curl.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ['NOTES_TEST_ROOT'])
+args = sys.argv[1:]
+url = next(arg for arg in args if arg.startswith('https://'))
+with (root / 'curl.jsonl').open('a') as log:
+    print(json.dumps(args), file=log)
+response = json.loads((root / 'responses.json').read_text()).get(url)
+if response is None:
+    sys.exit(6)
+Path(args[args.index('-o') + 1]).write_text(json.dumps(response))
+""")
+        self.responses = {}
+        self.reply(self.stable, 'release-v4.6.0.json')
+        self.reply(self.refs, 'refs-v4.6.0-rc.json')
+        self.reply(self.rc, 'release-v4.6.0-rc2.json')
+        self.log.write_text(update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)']))
+
+    def reply(self, path, fixture):
+        self.responses[self.api + path] = json.loads((ROOT / 'test/fixtures' / fixture).read_text())
+
+    def notes(self, json_output=True):
+        (self.root / 'responses.json').write_text(json.dumps(self.responses))
+        return self.cli('notes', json_output=json_output)
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root / 'curl.jsonl').read_text().splitlines()]
+
+    def urls(self):
+        return [next(arg for arg in args if arg.startswith('https://')) for args in self.calls()]
+
+    def test_stub_keeps_summary_and_candidate_notes(self):
+        notes = self.notes()
+        release, = notes['releases']
+        self.assertEqual(self.urls(), [self.api + path for path in (self.stable, self.refs, self.rc)])
+        self.assertEqual(notes['status'], 'ok')
+        self.assertEqual(release['tag'], 'v4.6.0')
+        self.assertEqual(release['summary'], self.responses[self.api + self.stable]['body'])
+        self.assertTrue(release['body'].startswith('## New in rc2\n'))
+        self.assertIn('## Highlights', release['body'])
+        self.assertEqual(release['notesFrom'],
+                         {'tag': 'v4.6.0-rc2', 'url': 'https://github.com/omacom/omarchy/releases/tag/v4.6.0-rc2'})
+        self.assertNotIn('complete', release)
+        rendered = self.notes(json_output=False)
+        self.assertLess(rendered.index('Release notes:'), rendered.index('Full notes from release candidate v4.6.0-rc2'))
+        self.assertLess(rendered.index('the final release may differ.'), rendered.index('## New in rc2'))
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_full_stable_release_has_no_candidate_lookup(self):
+        self.log.write_text(update())
+        self.reply('releases/tags/v4.0.4', 'release-v4.0.4.json')
+        self.responses[self.api + 'releases/tags/v4.0.4']['body'] += '\nhttps://omarchy.org/news/2026/12/example/'
+        notes = self.notes()
+        self.assertEqual(notes['status'], 'ok')
+        self.assertNotIn('notesFrom', notes['releases'][0])
+        self.assertEqual(self.urls(), [self.api + 'releases/tags/v4.0.4'])
+
+    def test_partial_stub_retries_candidate_and_trims_leading_quote(self):
+        candidate = self.responses.pop(self.api + self.rc)
+        for expected_calls in (3, 5):
+            notes = self.notes()
+            self.assertEqual(notes['status'], 'partial')
+            self.assertEqual(notes['message'], 'Full notes could not be fetched.')
+            self.assertEqual(len(self.calls()), expected_calls)
+            self.assertNotIn('notesFrom', notes['releases'][0])
+        candidate['body'] = '> Release candidate warning\n> More warning\n\nFull notes follow.'
+        self.responses[self.api + self.rc] = candidate
+        self.assertEqual(self.notes()['releases'][0]['body'], 'Full notes follow.')
+
+    def test_no_candidate_does_not_stop_later_tags(self):
+        # A patch jump walks both destination tags.
+        self.log.write_text(update(['upgraded omarchy (4.6.0-1 -> 4.6.2-1)']))
+        for patch in (1, 2):
+            tag = f'v4.6.{patch}'
+            self.responses[self.api + 'releases/tags/' + tag] = {
+                'tag_name': tag, 'body': self.responses[self.api + self.stable]['body']}
+            self.responses[self.api + 'git/matching-refs/tags/' + tag + '-rc'] = []
+        notes = self.notes()
+        self.assertEqual(notes['status'], 'partial')
+        self.assertEqual([r['tag'] for r in notes['releases']], ['v4.6.1', 'v4.6.2'])
+        self.assertEqual(len(self.calls()), 4)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
