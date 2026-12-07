@@ -27,15 +27,20 @@ your machine, scoped to one update run. Other plugins show you what an update
 
 Every package, migration and reboot flag from one update session, grouped so a
 145-package night is legible. Omarchy's own version move first, then anything
-with reboot-related changes, then named applications and inferred migration
-package changes, then the long tail collapsed behind a count. Other changes
-during the same window are shown separately and excluded from update totals.
+with reboot-related changes, then named applications and inferred package
+changes from migrations and the orphan sweep. The long tail is collapsed
+behind a count. Other changes during the same window are shown separately and
+excluded from update totals.
 
 ### Release notes
 
 The official Omarchy notes for **the exact version jump that session made** —
 not "latest on GitHub" — parsed into headings, bullets and paragraphs rather
 than dumped as raw Markdown.
+
+When a stable release description links to the news post and carries no
+detailed notes, the viewer shows its summary and labels any full notes drawn
+from the latest release candidate for that version.
 
 ![Release notes for the recorded version jump in the desktop window](docs/img/notes.png)
 
@@ -84,10 +89,11 @@ disappears the moment you open the window. It carries no badge and no count. It
 never tells you updates are available — that is `omarchy.system-update`'s job,
 and this plugin does not duplicate, clone or replace it.
 
-Nothing polls. The widget checks recorded sessions when the shell starts, and
-watches the read marker with a `FileView` so opening the window clears the icon.
-Stable 4.0.4 restarts the shell at the end of a successful update. Failed updates
-and updates over SSH or a TTY may need a manual re-check:
+The widget checks recorded sessions on shell startup and when
+`/var/log/pacman.log` or the read marker changes. Omarchy 4.5 and 4.6 can
+restart the shell mid-update, before AUR packages finish. If more package
+changes land after you open the window, the icon can reappear for that same
+session. You can also request a refresh manually.
 
 ```bash
 omarchy-shell -q io.github.bvisagie.what-changed refresh
@@ -96,12 +102,6 @@ omarchy-shell -q io.github.bvisagie.what-changed refresh
 That handler lives on the bar widget, so it exists only while the widget is in
 `bar.layout` — which is the normal installation, and the only one where there is
 an icon to re-check in the first place.
-
-The inspected upstream development flow restarts the shell before hooks, mise
-and AUR finish. Version 1.1.0 can therefore show a partial session until a manual
-refresh or another shell restart. Reading that session records its ID; later
-changes to the same ID do not restore the icon in this release. Event-driven
-refresh and content fingerprints are reserved for a separately reviewed release.
 
 A current system reboot request appears in the window only. It never makes the
 bar icon appear, even if the request came from an unrelated system action.
@@ -146,6 +146,7 @@ everything stays reachable.
 | `j` `k`, arrows, `PgUp` `PgDn`, `Home` `End` | Scroll |
 | `e` | Expand the collapsed "other packages" group |
 | `o` | Open the GitHub compare for this jump |
+| `n` | Open the newest available Omarchy news post from the Release notes tab |
 | `Esc` `q` | Close |
 
 There is deliberately no key that starts an update.
@@ -218,16 +219,18 @@ Session ids, exit codes and the `--json` contracts are in the
 
 ## How it works
 
-What Changed needs no hook and no capture step. Every `omarchy update` starts
-with the same keyring step in `/var/log/pacman.log`, so the plugin rebuilds each
-update session from that log after the fact, including history from before you
-installed it.
+What Changed rebuilds each update session from the keyring command and
+subsequent activity in `/var/log/pacman.log`. It can read history from before
+you installed the plugin.
 
 A few things are inferred rather than recorded, and the window says so:
 
 - **Packages a migration installed or removed** carry an `(inferred)` label.
   Omarchy's migration completion markers place them inside the update, but a
   manual command run at the same moment cannot be ruled out.
+- **Packages removed in the orphan sweep** on Omarchy 4.5 and later carry an
+  `(inferred)` label. The sweep shares its command with `omarchy pkg remove`,
+  so the plugin uses its position after migrations and before AUR updates.
 - **Other pacman activity near an update**, such as an `omarchy pkg add` you ran
   yourself, appears under *Other changes during this window* and is left out of
   the update's totals.
@@ -246,8 +249,8 @@ Two paths, both removable, and nothing else anywhere:
 
 | Path | What |
 |---|---|
-| `~/.local/state/io.github.bvisagie.what-changed/last-read` | One line naming the newest session you have opened. This is what makes the bar icon appear and disappear |
-| `~/.cache/io.github.bvisagie.what-changed/releases/` | Fetched release notes, cached indefinitely in 1.1.0. Release descriptions can change; revalidation is future work |
+| `~/.local/state/io.github.bvisagie.what-changed/last-read` | One line in the form `<id> <total>:<lastChangeEpoch>`, recording which session you opened and how much of it you read |
+| `~/.cache/io.github.bvisagie.what-changed/releases/` | Release notes. Explicit notes requests revalidate cached stable descriptions older than 24 hours and use the cache if revalidation fails |
 
 It never writes to your Omarchy config, never touches `/var/log/pacman.log`, and
 never needs sudo.
@@ -268,9 +271,9 @@ not clear XDG state or cache, which is why the second command is listed.
 
 ## Requirements
 
-Omarchy 4.x. Uses only `bash`, `jq`, `awk`, `curl` and coreutils — `jq` is
-already a hard dependency of the `omarchy` package and the rest ship with base.
-No Python, no Node at runtime.
+Omarchy 4.x, verified against 4.6.0. The CLI uses `bash`, `jq`, GNU `awk`,
+`curl` and coreutils. `jq` is a dependency of the `omarchy` package and the
+other tools ship with base.
 
 ## More
 

@@ -10,17 +10,16 @@ everyday use, see the [README](../README.md).
 This is the part worth understanding, because it is what lets the plugin work
 with no hook and no capture step.
 
-Every `omarchy update` begins by running
-`pacman -Sy --needed --noconfirm archlinux-keyring` (from
-`omarchy-update-keyring`), and that lands in `/var/log/pacman.log`.
-**That line is the head of a session**, even when `--needed` skips installing
-an already current keyring and no package transaction follows. Older invocations
-without `--needed` are also recognized. The parser accepts either order of
-`--needed` and `--noconfirm` and an optional `--` before the package name.
-Omarchy 4.5 refreshes every installed keyring in the same invocation, so other
-`*-keyring` packages may follow `archlinux-keyring`. It also runs the system
-step through `systemd-run`, which logs `/usr/bin/pacman`; the parser treats
-that path as plain `pacman` for every command form below.
+The keyring package invocation from `omarchy-update-keyring` starts the
+session, even when `--needed` skips installing an already current keyring.
+Omarchy 4.5 installs its keyrings alongside the database refresh in one
+`pacman -Sy` invocation. On the 4.6 platform-keyring path, the database refresh
+is a bare `pacman -Sy --noconfirm` and the following `pacman -S` invocation
+starts the session. That split install must begin with `archlinux-keyring
+omarchy-keyring` in that order. The database refresh does not extend an
+earlier session. The system step runs through `systemd-run` and may log
+`/usr/bin/pacman`, which is treated as plain `pacman` for all command forms below.
+
 The log order splits sessions at each such invocation. Recognized update
 commands are admitted within one hour of the last recognized activity; accepted
 commands extend that rolling window. Matching is heuristic: a manual command
@@ -38,11 +37,14 @@ shows the newest attempt.
 | Invocation | Recognition |
 |---|---|
 | `pacman -Sy [--needed] --noconfirm [--] archlinux-keyring [<other>-keyring …]` | Session start and update-keyring; `--needed` may also follow `--noconfirm` |
+| `pacman -S --needed --noconfirm [--] archlinux-keyring omarchy-keyring [<other>-keyring …]` | Session start on the split platform path. `--needed` may also follow `--noconfirm` |
 | `pacman -S --noconfirm --needed [--] omarchy-keyring` | First-run keyring install |
 | `pacman -Syu … --overwrite /usr/share/omarchy/*` | System package update |
+| `pacman -S --needed --noconfirm --ask=4 …`, targeting only `omarchy/mesa-aurora` and/or `omarchy/vulkan-aurora` | Apple Silicon graphics swap |
 | `pacman -U … --config /etc/pacman.conf … /.cache/yay/…` or `/.cache/paru/…`, without `--needed` | AUR update |
-| `pacman -D … --config /etc/pacman.conf …` | AUR dependency marking |
-| `pacman -Rns …` without `--noconfirm` | Orphan sweep |
+| `pacman -D … --config /etc/pacman.conf …` | AUR dependency marking only immediately after an owned AUR install or another owned mark in that chain |
+| `pacman -Rns …` without `--noconfirm` | Recognized orphan sweep on releases before 4.5 |
+| `pacman -Rns --noconfirm …` | Candidate for orphan sweep inference on 4.5 and later |
 
 ## Migration inference and nearby changes
 
@@ -83,24 +85,56 @@ final installed destination; removal without replacement makes subsequent
 versions unknown. Same-release reinstalls and unsupported development versions
 do not produce release-note or compare links.
 
-A rare migration can call `omarchy-update-keyring` mid-update. It is
-indistinguishable from a separate update attempt that stops before `-Syu`, so
-1.1.0 preserves two reconstructed sessions. The second segment has no system
+A rare migration can call `omarchy-update-keyring` mid-update. The same
+command also starts a separate update attempt that stops before `-Syu`, so
+the parser preserves two reconstructed sessions. The second segment has no system
 upgrade bracket and its candidate rows stay uncertain. No event belongs to both
 segments, including entries at the same second as the boundary.
 
 Retained pacman history bounds what can be reconstructed; rotated-away log
 entries and missing migration markers cannot be recovered by this plugin.
 
+## Orphan sweep inference
+
+On Omarchy 4.5 and later, both the update's orphan sweep and a manual
+`omarchy pkg remove` use `pacman -Rns --noconfirm`. The plugin takes the first
+completed removal-only transaction of that form after the system upgrade
+and before any owned AUR command that follows it. The command must start
+within 120 seconds of the latest timestamp from the system step's last log
+line, the last migration completion marker, or an earlier primary command's
+last log line. This includes post-transaction hooks in the anchor, so a long
+kernel or boot hook does not consume the sweep's time allowance. Log order
+determines which commands came first within a second.
+
+Migration inference takes precedence. A sweep that starts and completes in
+the same second as the last marker is reported as a migration package change.
+Otherwise the qualifying sweep is labelled `orphan-inferred` and counts
+toward package totals and reboot inference. Omarchy and reboot-related
+packages stay in their own groups with an `(inferred)` label. Other inferred
+removals appear under **Orphaned packages removed (inferred)**. A manual
+removal at that moment is still possible.
+
+The version gate uses the version known from pacman.log when the removal
+command ran, including any Omarchy upgrade in that session. An unknown
+version after log rotation uses modern rules if the session started with
+`archlinux-keyring omarchy-keyring` in the same command. An older
+single-keyring start with no known version uses the legacy rules.
+
 ## Why not a post-update hook
 
-Because a hook **structurally cannot see the whole update**.
-`/usr/share/omarchy/bin/omarchy-update` calls `omarchy-hook post-update` *before*
-`omarchy-update-aur-pkgs`, `omarchy-update-mise`, `omarchy-update-orphan-pkgs`
-and `omarchy-update-restart`. A hook-written record's AUR list is empty by
-construction. Reading the log after the run includes the later package
-transactions and works retroactively, which is why a fresh install already has
-your history in it.
+The inspected 4.6 updater prunes old package archives, takes a snapshot,
+starts Stay Awake, runs the dev checkout step and checks for legacy Mac
+requirements. It then refreshes keyrings, upgrades system packages and
+performs the Apple graphics swap where applicable. If migrations are pending,
+it restarts the shell before running them. Migrations are followed by the
+orphan sweep, log analysis, clearing the stock update indicator and
+`omarchy-update-restart --services-only`, which restarts the shell.
+
+On Omarchy 4.5 and 4.6 the post-update hook runs after the orphan sweep and
+services-only phase. The 4.6 updater then runs mise and AUR updates, restarts
+the browser, verifies the boot files, releases Stay Awake and runs the
+reboot-only phase. Reading pacman.log includes those later package transactions
+as they arrive and works for updates from before installation.
 
 ## What is derived, and how honestly
 
@@ -117,6 +151,15 @@ your history in it.
 | `mise` | Not recorded per-session anywhere, so not claimed |
 | Repo | Not in `pacman.log`, and `pacman -Si` needs a sync, so not claimed |
 
+Reboot-related packages include the supported kernel images (`linux`,
+`linux-lts`, `linux-zen`, `linux-hardened`, `linux-rt`, `linux-rt-lts`,
+`linux-omarchy`, `linux-t2`, `linux-aurora`, `linux-aarch64`,
+`linux-omarchy-aarch64` and `linux-omarchy-n1x`), `linux-omarchy-dtbs`,
+`linux-firmware` and its suffixed packages, NVIDIA drivers and prebuilt Omarchy NVIDIA modules,
+`mesa`, `mesa-aurora`, `amdgpu` and `hyprland`. Omarchy prompts for a reboot
+when the running Hyprland executable has been replaced. Kernel headers,
+Vulkan ICDs and out-of-tree DKMS packages are outside this class.
+
 `counts.aur` and the AUR group answer different questions. The count is
 provenance — how many packages in that session came from the AUR — while the
 group lists only the AUR packages not already shown under Apps or Omarchy. A
@@ -125,12 +168,13 @@ session that upgraded `brave-origin-bin` and `ai-usagebar-bin` reports
 
 ## Omarchy integration points
 
-Update reconstruction compatibility evidence dated **1 October 2026**:
+The table records update reconstruction checks through **7 December 2026**.
 
 | Omarchy | Evidence and limits |
 |---|---|
 | Stable 4.0.4 | Six-event real update fixture, migration completion markers, kernel families, command forms and pinned manifest validator |
-| `quattro` at `c05d901` | Inspected command forms (including optional `--`) and pinned manifest validator; early shell restart can leave the 1.1.0 widget stale until manual refresh |
+| `quattro` at `c05d901` | Inspected command forms, including optional `--`, and pinned manifest validator |
+| Stable 4.6.0 | Inspected installed scripts and migrations. Synthetic fixtures exercise a 4.5.0 → 4.6.0 update and the split platform keyring and Apple graphics paths. The actual platform commands were inspected, and the host's log contains no real 4.5 → 4.6 jump |
 
 These are inspected snapshots, not a guarantee for future upstream changes.
 Session recognition was also checked on **20 October 2026** against the
@@ -149,13 +193,13 @@ host's hide-and-unload lifecycle. The integration points are:
 
 | Depends on | Where | Used for |
 |---|---|---|
-| `pacman -Sy [--needed] --noconfirm [--] archlinux-keyring [<other>-keyring …]` runs first | `bin/omarchy-update-keyring` | The session start marker |
-| Stable restarts near the end; inspected upstream restarts before later steps | `bin/omarchy-update-restart` | The widget refreshing without a poller |
-| The orphan sweep omits `--noconfirm` | `bin/omarchy-update-orphan-pkgs` | Telling the sweep apart from `omarchy pkg remove` |
+| Combined `-Sy` or split `-S` keyring install | `bin/omarchy-update-keyring` | The session start marker |
+| 4.5 and 4.6 restart the shell before the AUR step | `bin/omarchy-update-restart` | Shell startup refresh plus log-change events for later package steps |
+| 4.5 and later remove orphans via `omarchy-pkg-drop` | `bin/omarchy-update-orphan-pkgs`, `bin/omarchy-pkg-drop` | Orphan sweep inference by position |
 | The AUR step runs `yay -Sua`, never `--needed` | `bin/omarchy-update-aur-pkgs` | Telling it apart from `omarchy pkg aur add` |
 | The post-update hook fires before AUR/mise | `bin/omarchy-update` | Why there is no hook |
 | Migration markers are touched after success | `bin/omarchy-migrate` | Attributing migrations by mtime |
 | The menu merges a user JSONC extension | `shell/plugins/menu/Menu.qml` | The `Update › What changed` entry |
 | Third-party widgets receive `bar`, `moduleName`, `settings`, and `bar.shell` exposes `summon` | `shell/plugins/bar/Bar.qml`, `shell/Ui/PluginBarApi.qml` | The widget opening the viewer in-process |
-| For a `bar-widget` plugin, "enabled" means placement in `bar.layout` | `shell/services/PluginRegistry.qml` | Why enabling needs `--section` |
+| Enabling a bar widget places it in `bar.layout`, using `barWidget.defaultSection` unless a section is supplied | `bin/omarchy-plugin-add`, `shell/services/PluginRegistry.qml` | Default widget placement |
 | The panel Loader injects `shell` and `manifest`, and the scoped `shell.hide` accepts the plugin's own id | `shell/shell.qml`, `shell/services/PluginShellApi.qml` | Dismissing the viewer unloads it, so `keepLoaded: false` keeps meaning something |

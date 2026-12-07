@@ -29,9 +29,8 @@ reporting a permissions problem as an empty history.
 
 ## JSON contracts
 
-QML never inspects the system; it consumes these. Anything added here must also
-be added to the matching `intake*` function in `Model.js`, or it will be dropped
-on purpose.
+QML consumes these contracts. Fields rendered by the viewer also need a
+matching intake rule in `Model.js`.
 
 ### `what-changed sessions --json`
 
@@ -83,8 +82,8 @@ if none qualifies. The viewer uses this ID for its initial selection.
 transactions never advance it. `incomplete` means an owned pacman transaction
 started without completing, not that the whole update succeeded or failed.
 
-`counts` includes all `update-command` and `migration-inferred` events before
-display truncation. `nearbyCounts` has the same operation-count shape for
+`counts` includes all `update-command`, `migration-inferred` and
+`orphan-inferred` events before display truncation. `nearbyCounts` has the same operation-count shape for
 `nearby-uncertain` events. Each `omitted` count describes only its own rows.
 The `omarchy` object starts from all Omarchy package events logged before this
 session, then reduces only its primary events. Outside or uncertain events do
@@ -104,10 +103,10 @@ has no effect on unread state. Channel always reports the current machine channe
 
 ### `what-changed show --json`
 
-Group order is fixed and meaningful: `omarchy`, `reboot`, `apps`, `migration-packages`,
-`migrations`, `aur`, `other`, `nearby`. A group with a `summary` states itself in one line instead of
-listing rows. `other` is collapsed and carries `count` with no `items` until
-`--expand other`.
+Groups appear in this order, `omarchy`, `reboot`, `apps`,
+`migration-packages`, `migrations`, `orphans`, `aur`, `other` and `nearby`.
+A group with a `summary` displays one line in the viewer. `other` is collapsed
+and carries `count` with no `items` until `--expand other`.
 
 ```json
 {
@@ -131,8 +130,8 @@ listing rows. `other` is collapsed and carries `count` with no `items` until
 ```
 
 `op` is one of `upgraded`, `installed`, `removed`, `downgraded`, `reinstalled`.
-Each package row has `attribution`: `update-command`, `migration-inferred` or
-`nearby-uncertain`, plus its recorded `occurredAt` timestamp. Groups carry exact
+Each package row has an `attribution` of `update-command`, `migration-inferred`,
+`orphan-inferred` or `nearby-uncertain` and a recorded `occurredAt` timestamp. Groups carry exact
 `count` and display `omitted` values; an `explanation` qualifies inferred and
 uncertain groups. `other` remains the sole expandable group. Priority package
 facts are retained independently of the bulk budget, and nearby rows have a
@@ -144,14 +143,18 @@ have exceeded the output cap.
 ```json
 { "schemaVersion": 1, "unread": false, "currentRebootRequest": "absent",
   "lastRead": "20260909T082737Z",
+  "lastReadFingerprint": { "total": 1, "lastChangeEpoch": 1788942463 },
   "newest": { "…a session, or null…" } }
 ```
 
-`newest` is the session named by `defaultSessionId`, so a no-op rerun cannot
-hide the actual update. `unread` is true when `newest` exists and
-`newest.id !== lastRead`. An absent marker means first run: this session is
-adopted so the bar starts quiet. An unreadable marker counts as unread when
-there is such a session, because claiming "all read" would swallow a real one.
+`newest` is the session named by `defaultSessionId`. `unread` is true when
+that session exists and its ID differs from `lastRead`, or when its primary
+count or newest primary event epoch exceeds the corresponding stored value.
+The marker is stored on one line as `<id> <total>:<lastChangeEpoch>`, with
+`0:0` for an empty session. A legacy ID-only marker still marks that session
+read and returns a null `lastReadFingerprint`. First-run `status` adopts
+the default session with its fingerprint. An unreadable marker counts as
+unread when a default session exists.
 
 ```json
 { "schemaVersion": 1,
@@ -162,6 +165,17 @@ there is such a session, because claiming "all read" would swallow a real one.
                   "body": "…markdown…" } ] }
 ```
 
-`status` is `ok`, `partial`, `no-jump` or `unavailable`. `Model.parseNotes` adds
-a `blocks` array per release — `h1`–`h3`, `p`, `li`, `code`, `quote`, `rule` —
-which is what `NotesView.qml` renders.
+`status` is `ok`, `partial`, `no-jump` or `unavailable`. A release
+augmented with candidate notes includes the original stable Markdown in
+`summary` and a `notesFrom` object with the candidate `tag` and GitHub release
+`url`. Its `body` holds the candidate notes. If enrichment fails, the stable
+description remains in `body` and the response is partial. `newsUrl` is
+present when the stable body links to an Omarchy news post of the supported
+form. The viewer's `n` key opens the newest such link on the Release notes tab.
+
+`Model.parseNotes` parses the body and summary into blocks (`h1`–`h3`, `p`,
+`li`, `code`, `quote` and `rule`) that `NotesView.qml` renders. Explicit notes
+requests revalidate cached stable descriptions older than 24 hours. Updates
+to the stable description can change or remove these fields without a schema
+version change. RC-channel package-version formats are unverified and
+currently have no notes or compare link.
