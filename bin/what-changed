@@ -127,6 +127,8 @@ parse_log() {
       if (c ~ /^pacman -S --noconfirm --needed (-- )?omarchy-keyring$/) return 1        # update-keyring, first run
       if (index(c, "pacman -Syu ") == 1 &&
           index(c, "--overwrite /usr/share/omarchy/*") > 0) return 1             # update-system-pkgs
+      if (c ~ /^pacman -S --needed --noconfirm --ask=4( omarchy\/(mesa|vulkan)-aurora)+$/)
+        return 1                                                             # update-apple-graphics
       if (index(c, "pacman -U") == 1 && index(c, "--config /etc/pacman.conf") > 0 &&
           (index(c, "/.cache/yay/") > 0 || index(c, "/.cache/paru/") > 0)) {
         # `omarchy pkg aur add` runs `yay -S --noconfirm --needed`, which

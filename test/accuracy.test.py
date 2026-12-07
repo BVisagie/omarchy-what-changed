@@ -617,6 +617,14 @@ class Fixture46(CliTest):
         self.assertEqual(latest['startedAt'], '2026-12-04T17:00:02+0000')
         self.assertEqual(latest['omarchy']['jump'], '4.5.0-1 → 4.6.0-1')
 
+    def test_apple_graphics_swap_is_owned(self):
+        self.load_platform()
+        out = self.show()
+        packages = {r['name']: r['attribution'] for r in rows(out)}
+        self.assertEqual(packages['mesa'], 'update-command')
+        self.assertEqual(packages['mesa-aurora'], 'update-command')
+        self.assertEqual(out['session']['nearbyCounts']['total'], 0)
+
     def test_bare_refresh_does_not_extend_previous_session(self):
         late = transaction(1900, 'pacman -S manual', ['installed manual (1)'])
         late += transaction(3800, SYSTEM, ['installed later (1)'])
