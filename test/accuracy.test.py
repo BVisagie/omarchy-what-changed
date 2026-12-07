@@ -601,6 +601,9 @@ class Accuracy(CliTest):
 
 
 class Fixture46(CliTest):
+    drop = 'pacman -Rns --noconfirm'
+    aur = 'pacman -U --config /etc/pacman.conf /home/u/.cache/yay/pkg/file.pkg.tar.zst'
+
     def load_x86(self):
         self.log.write_text((ROOT / 'test/fixtures/update-4.5-to-4.6.log').read_text())
         first = dt.datetime(2026, 12, 4, 17, tzinfo=dt.timezone.utc).timestamp()
@@ -648,6 +651,81 @@ class Fixture46(CliTest):
         self.assertTrue(packages['custom-app']['aur'])
         self.assertEqual(packages['custom-app']['attribution'], 'update-command')
         self.assertFalse(packages['brave-origin-bin']['aur'])
+
+    def test_x86_orphan_sweep_is_counted(self):
+        self.load_x86()
+        out = self.show()
+        group = next(g for g in out['groups'] if g['id'] == 'orphans')
+        self.assertEqual(group['count'], 3)
+        self.assertEqual({r['attribution'] for r in group['items']}, {'orphan-inferred'})
+        self.assertEqual(out['session']['counts']['total'], 46)
+        self.assertEqual(out['session']['counts']['removed'], 6)
+        nearby = next(g for g in out['groups'] if g['id'] == 'nearby')
+        self.assertEqual([r['name'] for r in nearby['items']], ['brave-origin-bin', 'htop'])
+        self.assertIn('removed 1.0-1 (inferred)', self.cli('show', json_output=False))
+
+    def test_orphan_version_gate(self):
+        multi = 'pacman -Sy --needed --noconfirm archlinux-keyring omarchy-keyring'
+        split = 'pacman -S --needed --noconfirm archlinux-keyring omarchy-keyring example-platform-keyring'
+        for keyring, version, modern in [(multi, None, True), (split, None, True),
+                                         (KEYRING, None, False), (multi, '4.0.4-1', False),
+                                         (KEYRING, '4.10.0-1', True), (KEYRING, '1:4.6.0-1', True)]:
+            with self.subTest(keyring=keyring, version=version):
+                events = [f'installed omarchy ({version})'] if version else ['upgraded jq (1 -> 2)']
+                self.log.write_text(command(0, keyring) + transaction(2, SYSTEM, events)
+                                    + transaction(4, f'{self.drop} sweep', ['removed sweep (1)'])
+                                    + transaction(6, 'pacman -Rns manual', ['removed manual (1)']))
+                attribution = {r['name']: r['attribution'] for r in rows(self.show())}
+                self.assertEqual(attribution['sweep'], 'orphan-inferred' if modern else 'nearby-uncertain')
+                self.assertEqual(attribution['manual'], 'nearby-uncertain' if modern else 'update-command')
+
+    def test_orphan_sweep_after_hooks_and_before_aur_by_log_order(self):
+        start = update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)'])
+        hook = alpm(153, "running '90-mkinitcpio-install.hook'...")
+        sweep = transaction(154, f'{self.drop} sweep', ['removed sweep (1)'], end=154)
+        aur = transaction(154, self.aur, ['upgraded pkg (1 -> 2)'], end=154)
+        for commands, attribution in [(sweep + aur, 'orphan-inferred'), (aur + sweep, 'nearby-uncertain')]:
+            with self.subTest(attribution=attribution):
+                self.log.write_text(start + hook + commands)
+                self.assertEqual(next(r for r in rows(self.show()) if r['name'] == 'sweep')['attribution'],
+                                 attribution)
+
+    def test_orphan_sweep_requires_removals_and_only_first_match(self):
+        self.log.write_text(update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)'])
+                            + transaction(10, f'{self.drop} incomplete', [], complete=False)
+                            + transaction(11, f'{self.drop} empty', [])
+                            + transaction(13, f'{self.drop} mixed', ['removed mixed (1)', 'installed added (1)'])
+                            + transaction(15, f'{self.drop} first', ['removed first (1)'])
+                            + transaction(17, f'{self.drop} second', ['removed second (1)'])
+                            + transaction(660, self.aur, ['upgraded pkg (1 -> 2)'])
+                            + transaction(2400, f'{self.drop} manual', ['removed manual (1)']))
+        attribution = {r['name']: r['attribution'] for r in rows(self.show())}
+        self.assertEqual(attribution['first'], 'orphan-inferred')
+        for name in ('mixed', 'added', 'second', 'manual'):
+            self.assertEqual(attribution[name], 'nearby-uncertain')
+
+    def test_orphan_explanations_for_omarchy_and_reboot_group(self):
+        start = update(['upgraded omarchy (4.5.0-1 -> 4.6.0-1)'])
+        sweep = transaction(13, f'{self.drop} mesa omarchy-keyring',
+                            ['removed mesa (1)', 'removed omarchy-keyring (1)'])
+        for migrated in (False, True):
+            with self.subTest(migrated=migrated):
+                migration = ''
+                if migrated:
+                    self.marker(10)
+                    migration = transaction(10, f'{self.drop} linux omarchy-settings',
+                                            ['removed linux (1)', 'removed omarchy-settings (1)'], end=10)
+                self.log.write_text(start + migration + sweep)
+                out = self.show()
+                self.assertTrue(out['session']['rebootRequired'])
+                groups = {g['id']: g for g in out['groups']}
+                for name in ('omarchy', 'reboot'):
+                    explanation = groups[name]['explanation']
+                    self.assertIn('removed right after migrations', explanation)
+                    self.assertEqual('within the migration completion bracket' in explanation, migrated)
+                if migrated:
+                    attribution = {r['name']: r['attribution'] for r in rows(out)}
+                    self.assertEqual(attribution['linux'], 'migration-inferred')
 
 
 if __name__ == '__main__':

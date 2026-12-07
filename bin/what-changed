@@ -119,6 +119,20 @@ parse_log() {
              c ~ /^pacman -S (--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring omarchy-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/
     }
 
+    function modern_orphans(version,   parts) {
+      if (version == "") return multi_keyring
+      sub(/^[0-9]+:/, "", version)
+      return match(version, /^([0-9]+)\.([0-9]+)/, parts) &&
+             (parts[1] + 0 > 4 || (parts[1] + 0 == 4 && parts[2] + 0 >= 5))
+    }
+
+    function command_form(c) {
+      if (c !~ /^pacman -Rns /) return ""
+      if (modern_orphans(known_version))
+        return c ~ /^pacman -Rns --noconfirm / ? "pkg-drop" : ""
+      return c !~ / --noconfirm( |$)/ ? "orphan-legacy" : ""
+    }
+
     # Recognition admits only known update commands to the rolling window.
     # All other transactions are recorded first, then bounded and attributed
     # using completion markers. A nearby command never extends ownership.
@@ -139,10 +153,7 @@ parse_log() {
       }
       if (index(c, "pacman -D ") == 1 &&
           index(c, "--config /etc/pacman.conf") > 0) return prev_owned_aur       # yay, mark dependencies
-      # update-orphan-pkgs runs `sudo pacman -Rns <orphans>`; `omarchy pkg
-      # remove` always passes --noconfirm. That is the whole difference.
-      if (index(c, "pacman -Rns ") == 1 && index(c, "--noconfirm") == 0) return 1
-      return 0
+      return form == "orphan-legacy"
     }
 
     function flush_command(   i, sep) {
@@ -154,9 +165,12 @@ parse_log() {
       if (system_command) {
         if (tx_started == 0 && tx_done == 0) system_end = cmd_last_epoch
         else system_end = (tx_started > 0 && tx_started == tx_done ? tx_end : -1)
+        system_last = cmd_last_epoch
+        system_index = ncmd + 1
       }
-      commands[++ncmd] = sprintf("{\"owned\":%s,\"startedEpoch\":%d,\"finishedEpoch\":%d,\"complete\":%s,\"events\":[",
-        own ? "true" : "false", cmd_epoch, tx_end,
+      ncmd++
+      commands[ncmd] = sprintf("{\"index\":%d,\"owned\":%s,\"aur\":%s,\"form\":\"%s\",\"startedEpoch\":%d,\"finishedEpoch\":%d,\"lastEpoch\":%d,\"complete\":%s,\"events\":[",
+        ncmd, own ? "true" : "false", aur ? "true" : "false", form, cmd_epoch, tx_end, cmd_last_epoch,
         (tx_started > 0 && tx_started == tx_done ? "true" : "false"))
       sep = ""
       for (i = 1; i <= nev; i++) { commands[ncmd] = commands[ncmd] sep ev[i]; sep = "," }
@@ -169,8 +183,8 @@ parse_log() {
       flush_command()
       printf "{\"startedAt\":\"%s\",\"finishedAt\":\"%s\",\"startedEpoch\":%d,\"finishedEpoch\":%d,",
         jesc(s_start), jesc(s_last), s_start_epoch, s_last_epoch
-      printf "\"id\":\"%s\",\"incomplete\":%s,\"systemBoundaryEpoch\":%d,",
-        s_id, (incomplete ? "true" : "false"), system_end
+      printf "\"id\":\"%s\",\"incomplete\":%s,\"systemBoundaryEpoch\":%d,\"systemLastEpoch\":%d,\"systemIndex\":%d,",
+        s_id, (incomplete ? "true" : "false"), system_end, system_last, system_index
       printf "\"versionBefore\":{\"package\":\"%s\",\"version\":\"%s\"},\"commands\":[",
         field(s_seed_package, 128), field(s_seed_version, 64)
       sep = ""
@@ -183,7 +197,9 @@ parse_log() {
       started = 1; s_start = ts; s_last = ts
       s_start_epoch = epoch_of(ts); s_last_epoch = s_start_epoch
       s_id = s_start_epoch >= 0 ? strftime("%Y%m%dT%H%M%SZ", s_start_epoch, 1) : "unknown"
-      ncmd = 0; incomplete = 0; system_end = -1; prev_owned_aur = 0
+      ncmd = 0; incomplete = 0; prev_owned_aur = 0
+      system_end = -1; system_last = -1; system_index = -1
+      multi_keyring = cmd ~ / archlinux-keyring omarchy-keyring( |$)/
       s_seed_package = (known_package != "" ? known_package : "omarchy")
       s_seed_version = known_version
       own_until = (s_start_epoch >= 0 ? s_start_epoch + ownwindow : 0)
@@ -213,6 +229,7 @@ parse_log() {
       else flush_command()
       if (!started) next
       e = epoch_of(ts)
+      form = command_form(cmd)
       own = is_update_cmd(cmd) && (e < 0 || own_until <= 0 || e <= own_until)
       system_command = own && index(cmd, "pacman -Syu ") == 1
       aur = (index(cmd, "pacman -U") == 1 &&
@@ -333,6 +350,7 @@ readonly JQ_CLASSES='
     elif (.name | omarchyClass) then "omarchy"
     elif (.name | rebootClass) then "reboot"
     elif .attribution == "migration-inferred" then "migration-packages"
+    elif .attribution == "orphan-inferred" then "orphans"
     elif (.name | appClass) then "apps"
     elif .aur then "aur"
     else "other" end;
@@ -407,6 +425,34 @@ enrich_sessions() {
         .row = $row | if $row.priority then . else .bulk += 1 end;
         if .row.priority or .bulk <= $room then .row | del(.priority, .epoch) else empty end);
 
+  def inWindow($s; $end):
+    .owned or (.startedEpoch >= $s.startedEpoch and .startedEpoch >= 0
+               and .startedEpoch <= $end
+               and all(.events[]; .epoch >= 0 and .epoch <= $end)
+               and (.finishedEpoch < 0 or .finishedEpoch <= $end));
+
+  def attributableEvents($s; $windowEnd; $migrationEnd):
+    (first($s.commands[] | select(.index > $s.systemIndex and .owned and .aur) | .index)
+     // null) as $firstAur
+    | foreach ($s.commands[] | select(inWindow($s; $windowEnd))) as $c
+        ({lower: ([$s.systemLastEpoch, $migrationEnd] | max), swept: false};
+         .lower as $lower
+         | .attribution = (if $c.owned then "update-command"
+           elif $c.complete and $s.systemBoundaryEpoch >= 0
+                and $c.startedEpoch >= $s.systemBoundaryEpoch
+                and $c.finishedEpoch >= $c.startedEpoch and $c.finishedEpoch <= $migrationEnd
+           then "migration-inferred"
+           elif (.swept | not) and $c.form == "pkg-drop" and $c.complete
+                and ($c.events | length) > 0 and all($c.events[]; .op == "removed")
+                and $s.systemBoundaryEpoch >= 0 and $c.index > $s.systemIndex
+                and $c.startedEpoch >= $lower and $c.startedEpoch <= $lower + 120
+                and ($firstAur == null or $c.index < $firstAur)
+           then "orphan-inferred" else "nearby-uncertain" end)
+         | if .attribution == "orphan-inferred" then .swept = true else . end
+         | if .attribution != "nearby-uncertain" then .lower = ([$lower, $c.lastEpoch] | max) else . end;
+         .attribution as $attribution
+         | $c.events[] | . + {attribution: $attribution} | . + {bucket: bucket});
+
   . as $raw
   | [range(0; $raw | length) as $i
       | $raw[$i] as $s
@@ -417,20 +463,7 @@ enrich_sessions() {
          else $migrations | map(select(.epoch >= $s.startedEpoch and .epoch <= $graceEnd
                                       and ($nextStart == null or .epoch < $nextStart))) end) as $markers
       | (($markers // []) | map(.epoch) | max // -1) as $migrationEnd
-      | [$s.commands[]
-          # Sessions are split by log order before timestamps are considered.
-          # Candidates must finish inside the fixed time window as well.
-          | select(.owned or (.startedEpoch >= $s.startedEpoch and .startedEpoch >= 0
-                              and .startedEpoch <= $windowEnd
-                              and (all(.events[]; .epoch >= 0 and .epoch <= $windowEnd))
-                              and (.finishedEpoch < 0 or .finishedEpoch <= $windowEnd)))
-          | (if .owned then "update-command"
-             elif .complete and $s.systemBoundaryEpoch >= 0
-                  and .startedEpoch >= $s.systemBoundaryEpoch
-                  and .finishedEpoch >= .startedEpoch and .finishedEpoch <= $migrationEnd
-             then "migration-inferred" else "nearby-uncertain" end) as $attribution
-          | .events[] | . + {attribution: $attribution, bucket: (. + {attribution: $attribution} | bucket)}
-        ] as $events
+      | [attributableEvents($s; $windowEnd; $migrationEnd)] as $events
       | ($events | map(select(.attribution != "nearby-uncertain"))) as $primary
       | ($events | map(select(.attribution == "nearby-uncertain"))) as $nearby
       | [$primary | displayed] as $shown
@@ -486,6 +519,16 @@ group_session() {
   jq --arg expand "$expand" "$JQ_CLASSES"'
   def row: {kind: "pkg", op: .op, name: .name, from: .from, to: .to,
             aur: .aur, attribution: .attribution, occurredAt: .occurredAt};
+  def inferredExplanation:
+    any(.items[]; .attribution == "migration-inferred") as $migration
+    | any(.items[]; .attribution == "orphan-inferred") as $orphan
+    | if $migration and $orphan then
+        "Rows marked inferred fall within the migration completion bracket or were removed right after migrations, where omarchy update removes orphaned packages. Concurrent manual commands cannot be ruled out."
+      elif $migration then
+        "Rows marked inferred fall within the migration completion bracket. Concurrent manual commands cannot be ruled out."
+      elif $orphan then
+        "Rows marked inferred were removed right after migrations, where omarchy update removes orphaned packages. omarchy pkg remove uses the same command, so a manual removal at that moment cannot be ruled out."
+      else null end;
   . as $s
   | [ {id: "omarchy", title: "Omarchy"},
       {id: "reboot", title: "Reboot-related changes"},
@@ -493,6 +536,8 @@ group_session() {
       {id: "migration-packages", title: "Migration package changes (inferred)",
        explanation: "Completion markers place these transactions in the migration phase. Concurrent manual commands cannot be ruled out."},
       {id: "migrations", title: "Migrations"},
+      {id: "orphans", title: "Orphaned packages removed (inferred)",
+       explanation: "Removed right after migrations, where omarchy update removes orphaned packages. omarchy pkg remove uses the same command, so a manual removal at that moment cannot be ruled out."},
       {id: "aur", title: "AUR"},
       {id: "other", title: "Other packages", collapsed: true},
       {id: "nearby", title: "Other changes during this window",
@@ -507,8 +552,9 @@ group_session() {
           .items = ($s.events | map(select(.bucket == $g.id) | row) | sort_by(.name))
           | .count = ($s.groupCounts[.id] // 0)
           | .omitted = (.count - (.items | length))
-          | if (.id == "omarchy" or .id == "reboot") and any(.items[]; .attribution == "migration-inferred") then
-              .explanation = "Rows marked inferred fall within the migration completion bracket. Concurrent manual commands cannot be ruled out."
+          | if .id == "omarchy" or .id == "reboot" then
+              inferredExplanation as $explanation
+              | if $explanation != null then .explanation = $explanation else . end
             else . end
           | if .id == "other" then
               .title = (if .count == 1 then "1 other package" else "\(.count) other packages" end)
@@ -741,7 +787,8 @@ render_show_text() {
             elif $g.id == "other" and ($g.items | length) == 0
             then "  (what-changed show --expand other)"
             else ($g.items[] | "  \(.name | pad($w))  \(versionText)"
-                  + (if .attribution == "migration-inferred" then " (inferred)" else "" end) | sub(" +$"; ""))
+                  + (if .attribution == "migration-inferred" or .attribution == "orphan-inferred"
+                     then " (inferred)" else "" end) | sub(" +$"; ""))
             end )
       ),
       (if $s.counts.omitted > 0 then "\n\($s.counts.omitted) further package rows omitted." else empty end),

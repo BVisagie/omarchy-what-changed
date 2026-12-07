@@ -138,7 +138,7 @@ function intakeItem(raw) {
     from: isMigration ? "" : text(raw.from, MAX_VERSION),
     to: isMigration ? "" : text(raw.to, MAX_VERSION),
     attribution: isMigration ? "" : enumValue(raw.attribution,
-      ["update-command", "migration-inferred", "nearby-uncertain"], ""),
+      ["update-command", "migration-inferred", "orphan-inferred", "nearby-uncertain"], ""),
     aur: raw.aur === true
   }
 }

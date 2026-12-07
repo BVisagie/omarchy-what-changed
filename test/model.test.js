@@ -148,6 +148,10 @@ console.log('collapsed groups')
 console.log('')
 console.log('malformed payloads degrade')
 {
+  is('orphan inference is admitted',
+    M.intakeItem({ name: 'pkg', attribution: 'orphan-inferred' }).attribution, 'orphan-inferred')
+  is('unknown attribution is dropped',
+    M.intakeItem({ name: 'pkg', attribution: 'unknown' }).attribution, '')
   is('unparseable JSON', M.parseShow('not json').ok, false)
   is('and says so', M.parseShow('not json').error, 'Could not read this session.')
   is('empty string', M.parseShow('').ok, false)
