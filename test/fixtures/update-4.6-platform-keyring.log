@@ -1,0 +1,14 @@
+# Synthetic Apple Silicon-style log modeled on Omarchy 4.6.0 split keyring and Apple graphics scripts.
+# example-platform-keyring is a placeholder for an installed platform keyring.
+[2026-12-04T17:00:00+0000] [PACMAN] Running 'pacman -Sy --noconfirm'
+[2026-12-04T17:00:02+0000] [PACMAN] Running 'pacman -S --needed --noconfirm archlinux-keyring omarchy-keyring archlinuxarm-keyring example-platform-keyring'
+[2026-12-04T17:00:05+0000] [PACMAN] Running '/usr/bin/pacman -Syu --noconfirm --overwrite /usr/share/omarchy/*'
+[2026-12-04T17:00:05+0000] [ALPM] transaction started
+[2026-12-04T17:00:05+0000] [ALPM] upgraded omarchy (4.5.0-1 -> 4.6.0-1)
+[2026-12-04T17:00:05+0000] [ALPM] upgraded linux-aurora (7.2.5-1 -> 7.3.2-1)
+[2026-12-04T17:00:06+0000] [ALPM] transaction completed
+[2026-12-04T17:00:45+0000] [PACMAN] Running 'pacman -S --needed --noconfirm --ask=4 omarchy/mesa-aurora'
+[2026-12-04T17:00:45+0000] [ALPM] transaction started
+[2026-12-04T17:00:45+0000] [ALPM] removed mesa (1:26.2.1-1)
+[2026-12-04T17:00:45+0000] [ALPM] installed mesa-aurora (1:26.2.2-1)
+[2026-12-04T17:00:46+0000] [ALPM] transaction completed

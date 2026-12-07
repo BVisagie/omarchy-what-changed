@@ -44,7 +44,7 @@ def rows(payload):
     return [r for g in payload['groups'] for r in g['items'] if r['kind'] == 'pkg']
 
 
-class Accuracy(unittest.TestCase):
+class CliTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -67,8 +67,8 @@ class Accuracy(unittest.TestCase):
                     'WHAT_CHANGED_CACHE_DIR': str(self.root / 'cache'), 'WHAT_CHANGED_OWN_WINDOW': '3600'}
         self.env.pop('WHAT_CHANGED_REBOOT_MARKER_EPOCH', None)
 
-    def marker(self, second=20):
-        path = self.state / 'migrations/1789325478.sh'
+    def marker(self, second=20, migration='1789325478'):
+        path = self.state / 'migrations' / f'{migration}.sh'
         path.touch()
         os.utime(path, (BASE + second, BASE + second))
 
@@ -82,6 +82,8 @@ class Accuracy(unittest.TestCase):
     def show(self):
         return self.cli('show', '--expand', 'other')
 
+
+class Accuracy(CliTest):
     def test_keyring_start_formats_and_unread_status(self):
         commands = [KEYRING, 'pacman -Sy --needed --noconfirm archlinux-keyring',
                     'pacman -Sy --noconfirm --needed archlinux-keyring']
@@ -571,6 +573,31 @@ class Accuracy(unittest.TestCase):
         marker.unlink()
         self.assertEqual(self.show()['currentRebootRequest'], 'absent')
         self.assertEqual((self.root / 'read/last-read').read_text(), '20260916T055719Z\n')
+
+
+class Fixture46(CliTest):
+    def load_x86(self):
+        self.log.write_text((ROOT / 'test/fixtures/update-4.5-to-4.6.log').read_text())
+        first = dt.datetime(2026, 12, 4, 17, tzinfo=dt.timezone.utc).timestamp()
+        for offset in (7248, 7258, 7268, 7278, 7290):
+            epoch = int(first) + offset
+            self.marker(epoch - BASE, str(epoch))
+
+    def load_platform(self):
+        self.log.write_text((ROOT / 'test/fixtures/update-4.6-platform-keyring.log').read_text())
+
+    def test_x86_session_and_migrations(self):
+        self.load_x86()
+        latest, earlier = self.cli('sessions')['sessions']
+        self.assertEqual(earlier['omarchy']['to'], '4.5.0-1')
+        self.assertEqual(latest['omarchy']['jump'], '4.5.0-1 → 4.6.0-1')
+        packages = {r['name']: r for r in rows(self.show())}
+        self.assertEqual(
+            {name for name, row in packages.items() if row['attribution'] == 'migration-inferred'},
+            {'folio', 'omaview', 'imv', 'mpv-mpris', 'yaru-icon-theme', 'voxtype-bin'})
+        self.assertTrue(packages['custom-app']['aur'])
+        self.assertEqual(packages['custom-app']['attribution'], 'update-command')
+        self.assertFalse(packages['brave-origin-bin']['aur'])
 
 
 if __name__ == '__main__':
