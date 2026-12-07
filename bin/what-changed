@@ -1,10 +1,9 @@
 #!/bin/bash
 # what-changed — what actually landed on this machine after `omarchy update`.
 #
-# Sessions come out of /var/log/pacman.log. omarchy-update-keyring always runs
-# `pacman -Sy --needed --noconfirm archlinux-keyring` (older versions omit
-# --needed; 4.5 appends the other installed keyrings), so that invocation marks
-# the head of every `omarchy update`.
+# Sessions come out of /var/log/pacman.log. The keyring package invocation
+# starts each update. It uses -Sy in the combined refresh and install form
+# and -S with both Arch and Omarchy keyrings after a split platform refresh.
 # Everything up to the next one is a single session, however many pacman
 # transactions it took. Recognition and completion-marker
 # inference below distinguish primary changes from uncertain nearby activity.
@@ -114,10 +113,10 @@ parse_log() {
 
     # Share the start marker with ownership recognition. --needed can skip
     # the keyring transaction entirely; the invocation still starts a session.
-    # Omarchy 4.5 refreshes every installed keyring in the same invocation,
-    # archlinux-keyring first.
+    # Omarchy 4.6 can refresh the databases separately for a platform keyring.
     function is_session_start(c) {
-      return c ~ /^pacman -Sy (--noconfirm|--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/
+      return c ~ /^pacman -Sy (--noconfirm|--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/ ||
+             c ~ /^pacman -S (--needed --noconfirm|--noconfirm --needed) (-- )?archlinux-keyring omarchy-keyring( [a-z0-9][a-z0-9@._+-]*-keyring)*$/
     }
 
     # Recognition admits only known update commands to the rolling window.

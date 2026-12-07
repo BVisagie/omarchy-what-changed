@@ -226,6 +226,10 @@ class Accuracy(CliTest):
     def test_keyring_like_commands_do_not_start_sessions(self):
         for argv in ['pacman -Sy --needed --noconfirm omarchy-keyring',
                      'pacman -S --needed --noconfirm archlinux-keyring',
+                     'pacman -S --noconfirm --needed -- archlinux-keyring',
+                     'pacman -S --noconfirm archlinux-keyring omarchy-keyring',
+                     'pacman -S --needed --noconfirm archlinux-keyring omarchy-keyring foo',
+                     'pacman -S --needed --noconfirm omarchy-keyring archlinux-keyring',
                      'pacman -Sy --needed archlinux-keyring',
                      'pacman -Sy --needed --noconfirm archlinux-keyring-extra',
                      'pacman -Sy --needed --noconfirm archlinux-keyring extra',
@@ -585,6 +589,23 @@ class Fixture46(CliTest):
 
     def load_platform(self):
         self.log.write_text((ROOT / 'test/fixtures/update-4.6-platform-keyring.log').read_text())
+
+    def test_platform_keyring_starts_session(self):
+        self.load_platform()
+        latest, = self.cli('sessions')['sessions']
+        self.assertEqual(latest['startedAt'], '2026-12-04T17:00:02+0000')
+        self.assertEqual(latest['omarchy']['jump'], '4.5.0-1 → 4.6.0-1')
+
+    def test_bare_refresh_does_not_extend_previous_session(self):
+        late = transaction(1900, 'pacman -S manual', ['installed manual (1)'])
+        late += transaction(3800, SYSTEM, ['installed later (1)'])
+        self.log.write_text(update() + late)
+        previous, = self.cli('sessions')['sessions']
+        self.log.write_text(update() + command(1700, 'pacman -Sy --noconfirm') + late
+                            + command(5000, 'pacman -S --noconfirm --needed -- archlinux-keyring omarchy-keyring'))
+        latest, earlier = self.cli('sessions')['sessions']
+        self.assertEqual(latest['startedAt'], stamp(5000))
+        self.assertEqual(earlier, previous | {'isLatest': False})
 
     def test_x86_session_and_migrations(self):
         self.load_x86()
